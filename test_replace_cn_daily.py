@@ -293,6 +293,43 @@ class DailyReplacement(unittest.TestCase):
         self.assertEqual([json.loads(line)[0] for line in (self.service.root / "submissions").read_text().splitlines()],
                          [first["request_id"], jobs[second]["request_id"]])
 
+    def test_unhealthy_server_pauses_staging_until_it_recovers(self):
+        self.assertEqual(self.fetch_tick(), 0)
+        key = self.fetcher.records()[CODE]["request_id"]
+        self.service.publish(cloud.Receipt(key, HASH, "new-task-" + key, "complete", (self.service.item(),)))
+        with patch.object(self.fetcher, "server_healthy", return_value=False), \
+                patch.object(self.service, "open_file") as open_file:
+            self.assertEqual(self.fetch_tick(once=False), 0)
+            open_file.assert_not_called()
+        self.assertEqual(self.fetcher.records()[CODE]["phase"], "awaiting_receipt")
+        self.assertEqual(self.fetch_tick(once=False), 0)
+        self.assertEqual(self.fetcher.records()[CODE]["phase"], "staged")
+
+    def test_server_health_probe(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/ok" else 503)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            for url, expected in (("", True), (base + "/ok", True), (base + "/bad", False)):
+                with self.subTest(url=url), patch.dict(os.environ, {"REPLACE_CN_HEALTH_URL": url}):
+                    self.assertIs(self.fetcher.server_healthy(), expected)
+        finally:
+            server.shutdown()
+            server.server_close()
+        with patch.dict(os.environ, {"REPLACE_CN_HEALTH_URL": base + "/ok"}):
+            self.assertIs(self.fetcher.server_healthy(), False)
+
     def test_stall_hours_must_be_positive_integer(self):
         for value in ("", "0", "-1", "1.5"):
             with self.subTest(value=value), patch.dict(os.environ, {"REPLACE_CN_STALL_HOURS": value}):

@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import time
+import urllib.request
 
 import replace_chinese as rc
 from src import replace_cn_cloud as cloud
@@ -124,10 +125,29 @@ class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
             require(shutil.disk_usage(work).free >= info.st_size, "fetch space unavailable")
         return access
 
+    def server_healthy(self):
+        # Heavy library I/O (copy from 115, install) starts only while the A/GARDEN
+        # server answers; an unset URL disables the gate.
+        url = os.environ.get("REPLACE_CN_HEALTH_URL", "")
+        if not url:
+            return True
+        timeout = env_positive("REPLACE_CN_HEALTH_TIMEOUT", "10")
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=timeout) as response:
+                return response.status == 200
+        except Exception:
+            return False
+
     def advance(self, jobs, job):
         if job.get("workflow") != "daily-handoff-v1":
             # Imported work retains its old reservation. The old journal did
             # not record the magnet digest or use the daily installer protocol.
+            return
+        starts_io = job["phase"] == "awaiting_receipt" or (
+            job["phase"] == "staged" and not os.path.lexists(self.workspace_for(job) / "handoff.json"))
+        if starts_io and not self.server_healthy():
+            rc.log(f"paused {job['code']}: server health probe failed")
             return
         if job["phase"] == "awaiting_receipt":
             # Publish at most one handoff at a time so download copies and

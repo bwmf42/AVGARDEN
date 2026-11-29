@@ -25,6 +25,8 @@
 
 在取件状态目录的 `skip-codes.json` 中列出已下载或需跳过的番号，例如 `["DEMO-036", " demo-037-UC "]`。默认容器路径为 `/replace-state/skip-codes.json`，可用 `REPLACE_CN_SKIP_CODES_FILE` 指定其他文件。每次尝试提交前都会重读名单，按规范化后的番号匹配。文件缺失视为空名单，非法 JSON 或非字符串数组会报错。
 
+设置 `REPLACE_CN_HEALTH_URL`（如 `http://192.168.5.17:31471/api/version`）后，取件在开始从 115 取回文件及发布交接前先探测该地址，超时（`REPLACE_CN_HEALTH_TIMEOUT`，默认 10 秒）或非 200 时暂停并记日志，下一轮重试。未设置时不探测。已发布的交接不受影响，安装服务无网络，不做此探测。
+
 每日取件请求处于 `awaiting_receipt`、状态查询查不到回执且距创建超过 `REPLACE_CN_STALL_HOURS` 时，登记为 `stalled` 并记录 `stalled_at`。此变量须为正整数，默认 6 小时。`running` 回执代表下载中，继续轮询。`stalled` 释放当天的取件额度并停止轮询，原番号保留在 journal 中，后续扫描仍会跳过该番号，需人工处理。
 
 ### 切换条件
