@@ -1,5 +1,6 @@
 """Offline check.sh contract tests in isolated fixture repositories."""
 
+from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,33 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+class WorkerDockerignoreTest(unittest.TestCase):
+    def test_replacement_files_are_included_and_live_config_is_excluded(self):
+        rules = (ROOT / "Dockerfile.worker.dockerignore").read_text().splitlines()
+
+        def included(path):
+            result = True
+            candidates = [path, *(parent.as_posix() for parent in Path(path).parents
+                                  if parent != Path("."))]
+            # The last matching rule for a path or its parent wins.
+            for line in rules:
+                rule = line.strip()
+                if not rule or rule.startswith("#"):
+                    continue
+                pattern = rule.removeprefix("!").strip("/")
+                if any(fnmatchcase(candidate, pattern) for candidate in candidates):
+                    result = rule.startswith("!")
+            return result
+
+        source_files = sorted((ROOT / "src").glob("replace_cn_*.py"))
+        self.assertTrue(source_files)
+        for path in ("replace_cn_job.py", "replace_cn_install.py",
+                     *(file.relative_to(ROOT).as_posix() for file in source_files)):
+            with self.subTest(path=path):
+                self.assertTrue(included(path))
+        self.assertFalse(included("cfg/configs.json"))
 
 
 class CheckScriptTest(unittest.TestCase):

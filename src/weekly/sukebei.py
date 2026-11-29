@@ -4,6 +4,7 @@ import logging
 import re, urllib.parse
 from datetime import datetime
 from curl_cffi import requests
+from video_id import title_has_exact_code as _title_has_exact_code
 
 logger = logging.getLogger(__name__)
 
@@ -215,17 +216,6 @@ def _parse_nyaa_candidates(avid, page_html):
             "index": index,
         })
     return candidates
-
-
-def _title_has_exact_code(avid, title):
-    code = str(avid or "").strip().upper()
-    if not code:
-        return False
-    flexible = r"[\s._-]*".join(re.escape(part) for part in re.split(r"[-_]", code))
-    return bool(re.search(
-        rf"(?<![A-Z0-9]){flexible}(?:[\s._-]*(?:C|CH))?(?![A-Z0-9])",
-        str(title or "").upper(),
-    ))
 
 
 def _title_has_chinese_marker(avid, title):

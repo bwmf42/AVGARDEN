@@ -94,7 +94,18 @@ def normalize_video_id(raw):
     return ""
 
 
-def normalize_local_video_id(raw):
+def title_has_exact_code(avid, title):
+    code = str(avid or "").strip().upper()
+    if not code:
+        return False
+    flexible = r"[\s._-]*".join(re.escape(part) for part in re.split(r"[-_]", code))
+    return bool(re.search(
+        rf"(?<![A-Z0-9]){flexible}(?:[\s._-]*(?:C|CH))?(?![A-Z0-9])",
+        str(title or "").upper(),
+    ))
+
+
+def normalize_local_video_id(raw, *, include_uc=False):
     """Normalize a local folder/torrent label without stripping real ID prefixes."""
     text = unicodedata.normalize("NFKC", str(raw or "")).translate(_DASH_TRANSLATION)
     text = os_path_basename(text.strip()).upper()
@@ -102,8 +113,9 @@ def normalize_local_video_id(raw):
         return ""
 
     source_prefix = "|".join(re.escape(prefix) for prefix in _LOCAL_SOURCE_PREFIXES)
+    chinese_suffix = r"(?:CH|UC)" if include_uc else "CH"
     match = re.match(
-        rf"^(?:{source_prefix})([A-Z][A-Z0-9]{{1,15}}-\d{{2,8}})(?:[-_ .]?CH)(?:$|[-_ .(])",
+        rf"^(?:{source_prefix})([A-Z][A-Z0-9]{{1,15}}-\d{{2,8}})[-_ .]?{chinese_suffix}(?:$|[-_ .(])",
         text,
     )
     if match:
@@ -121,7 +133,7 @@ def normalize_local_video_id(raw):
             return normalized
 
     for match in re.finditer(
-        r"([0-9]*[A-Z][A-Z0-9]{0,15}-\d{2,8})(?:[-_ .]?CH)(?:$|[-_ .(])",
+        rf"([0-9]*[A-Z][A-Z0-9]{{0,15}}-\d{{2,8}})[-_ .]?{chinese_suffix}(?:$|[-_ .(])",
         text,
     ):
         normalized = normalize_video_id(match.group(1))

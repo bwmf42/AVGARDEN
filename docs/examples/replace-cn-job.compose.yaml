@@ -1,0 +1,111 @@
+# 审核用覆盖模板，显式选择此文件与 replace-cn profile，并在既有登记目录切换归属后生效。
+# guard 必须是普通 Worker 使用的实时目录视图。
+services:
+  worker:
+    environment:
+      REPLACE_CN_GUARD_GID: "${REPLACE_CN_GUARD_GID:?}"
+      PLWT_SEARCH_RATE_PATH: /replace-rate/plwt_search_rate.json
+    volumes:
+      - type: bind
+        source: ${REPLACE_CN_RATE_DIR:?}
+        target: /replace-rate
+        bind: {create_host_path: false}
+  replace-cn:
+    profiles: [replace-cn]
+    image: ${REPLACE_CN_CANDIDATE_IMAGE:?}
+    entrypoint: [/app/venv/bin/python3, -B, -u, /app/replace_cn_job.py]
+    user: "${REPLACE_CN_UID:?}:${REPLACE_CN_GID:?}"
+    group_add: ["${REPLACE_CN_IPC_GID:?}", "${REPLACE_CN_RATE_GID:?}", "${REPLACE_CN_GUARD_GID:?}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,mode=1777"]
+    restart: unless-stopped
+    healthcheck: {disable: true}
+    environment:
+      SAVE_PATH: /data
+      REPLACE_CN_STATE: /replace-state
+      REPLACE_CN_WORKSPACE: /replace-work
+      REPLACE_CN_IPC_GID: "${REPLACE_CN_IPC_GID:?}"
+      REPLACE_CN_RATE_GID: "${REPLACE_CN_RATE_GID:?}"
+      REPLACE_CN_GUARD_GID: "${REPLACE_CN_GUARD_GID:?}"
+      CHINESE_FORUM_DAILY_PAGES: "3"
+      # REPLACE_CN_BACKFILL_SINCE: "2026-09-01"
+      REPLACE_CN_DAILY_LIMIT: "${REPLACE_CN_DAILY_LIMIT:-1}"
+      PEACH_REPLACEMENT_SOCKET: /replace-ipc/bridge.sock
+      PEACH_REPLACEMENT_SERVER_UID: "${REPLACE_CN_PEACH_UID:?}"
+      PEACH_REPLACEMENT_SERVER_GID: "${REPLACE_CN_PEACH_GID:?}"
+      PLWT_SEARCH_RATE_PATH: /replace-rate/plwt_search_rate.json
+      CHINESE_FORUM_SAFE_SESSION_PATH: /replace-state/forum-session.json
+      LOG_DIR: /replace-state/logs
+      QBITTORRENT_URL: ${QBITTORRENT_URL:?}
+      QBITTORRENT_USERNAME: ${QBITTORRENT_USERNAME:?}
+      QBITTORRENT_PASSWORD: ${QBITTORRENT_PASSWORD:?}
+      PROXY: ${PROXY:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - type: bind
+        source: ${REPLACE_CN_IPC_DIR:?}
+        target: /replace-ipc
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_GUARD_DIR:?}
+        target: /db
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_STATE_DIR:?}
+        target: /replace-state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_WORK_DIR:?}
+        target: /replace-work
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_RATE_DIR:?}
+        target: /replace-rate
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AV_GARDEN_DATA_DIR:?}
+        target: /data
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_INSTALL_STATE_DIR:?}/done
+        target: /replace-done
+        read_only: true
+        bind: {create_host_path: false}
+  replace-cn-install:
+    profiles: [replace-cn]
+    image: ${REPLACE_CN_CANDIDATE_IMAGE:?}
+    entrypoint: [/app/venv/bin/python3, -B, -u, /app/replace_cn_install.py]
+    user: "0:0"
+    group_add: ["${REPLACE_CN_GID:?}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    read_only: true
+    restart: unless-stopped
+    healthcheck: {disable: true}
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      REPLACE_CN_DAILY_LIMIT: "${REPLACE_CN_DAILY_LIMIT:-1}"
+    volumes:
+      - type: bind
+        source: ${AV_GARDEN_DATA_DIR:?}
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_WORK_DIR:?}
+        target: /replace-handoff
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_INSTALL_WORK_DIR:?}
+        target: /replace-install-work
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_INSTALL_STATE_DIR:?}
+        target: /replace-install-state
+        bind: {create_host_path: false}

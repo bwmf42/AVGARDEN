@@ -526,9 +526,19 @@ func appendToQueue(id string, target string) error {
 		}
 	}
 	if !existing[id] {
-		f, err := os.OpenFile(queuePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		f, err := os.OpenFile(queuePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0640)
 		if err != nil {
 			return err
+		}
+		if err := f.Chmod(0640); err != nil {
+			f.Close()
+			return err
+		}
+		if gid, err := strconv.ParseUint(os.Getenv("REPLACE_CN_GUARD_GID"), 10, strconv.IntSize-1); err == nil && gid > 0 && os.Geteuid() == 0 {
+			if err := f.Chown(-1, int(gid)); err != nil {
+				f.Close()
+				return err
+			}
 		}
 		if _, err := f.WriteString(id + "\n"); err != nil {
 			f.Close()

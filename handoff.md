@@ -1,5 +1,16 @@
 # A/GARDEN 交接（当前）
 
+## 2026-11-29 事项 36 每日换版
+
+- 工作树基线 `ac61fa7`。日常取件与离线安装已拆为两服务，默认 forum-103 前三页、每日最多一部。成功后立即删除旧片备份，安装完成记录驱动取件清理。单样本审批入口继续可用。
+- 第 1 层专项与中文回归本地通过。Queue HTTP 测试在当前和基线均无法绑定 localhost，Go 全量缺离线 SQLite 依赖。全量 `--quick` 由 Claude 在沙箱外复跑。
+- 第 2 层通过。本机临时目录使用实际 MP4、ffprobe、ffmpeg 和离线 115 提供者，覆盖取件、换版、标记、回滚、备份删除、完成回执和取件清理。Linux 身份与跨挂载使用夹具。
+- 第 3 层待验收。核对 guard 实时文件的属组和轮换权限、zfuse/Peach 双服务挂载，以及从发布交接到离线安装结束的同番号写入边界。旧在途登记保留，切换前逐笔核对。[每日换版说明](docs/replace-cn-job.md)
+
+## 2026-11-28 事项 36 隔离树
+
+事项 36 已在 A/GARDEN 与 Peach 隔离树接入独立非 root 作业和私有 socket。默认关闭。切换、已有登记交接、回滚和要核实的媒体权限见[独立作业说明](docs/replace-cn-job.md)。[第一轮](docs/replace-cn-115-verification.md)与[第二轮](docs/replace-cn-115-peach-verification.md)是历史记录。真实 115 字段、生产文件系统和单样本仍待授权验收。
+
 更新时间：2026-11-02（Asia/Shanghai）；源码基线 `main@4c105e5`（已推送）。NAS 于 11-01 以 `4c105e5` 部署，11-02 `check_version.sh` 两侧 MATCH。
 
 ## 权威入口

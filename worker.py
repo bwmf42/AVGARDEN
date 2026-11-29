@@ -28,6 +28,7 @@ from queue_store import (
     clear_if_matches,
     clear_download_target,
     get_download_target,
+    guard_group_read,
     pop_first_matching,
     read_json,
     read_queue,
@@ -998,7 +999,7 @@ def download_video(avid):
                                 item["submitted_at"] = time.time()
                                 break
                         return items
-                    update_json(state_path, [], mark_cloud_submitted)
+                    update_json(state_path, [], mark_cloud_submitted, group_read=guard_group_read())
                 clear_download_target(download_targets_path, avid)
                 release_lock()
                 return False

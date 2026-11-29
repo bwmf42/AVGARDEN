@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import time
 from contextlib import contextmanager
 
@@ -98,10 +99,18 @@ def cleanup_expired_sources(path=None, now=None):
     return removed
 
 
+def _update_rate(path, mutate):
+    # Only an explicitly configured shared, setgid rate directory opts in.
+    # All other queue data keeps the ordinary private atomic-file mode.
+    parent = os.path.dirname(path) or "."
+    shared = path == os.environ.get("PLWT_SEARCH_RATE_PATH") and bool(os.stat(parent).st_mode & stat.S_ISGID)
+    return update_json(path, {}, mutate, group_read=shared)
+
+
 def _mark_plwt_rate_limited(path=None):
     """Mark that search was rate-limited, extending next interval to 60s."""
     path = path or PLWT_RATE_PATH
-    update_json(path, {}, lambda s: {**(s if isinstance(s, dict) else {}), "rate_limited": True})
+    _update_rate(path, lambda s: {**(s if isinstance(s, dict) else {}), "rate_limited": True})
 
 
 @contextmanager
@@ -118,7 +127,7 @@ def _plwt_search_slot(path=None):
         delay = interval - (_now() - last_search)
         if delay > 0:
             time.sleep(delay)
-        update_json(path, {}, lambda _: {"last_search": _now(), "rate_limited": False})
+        _update_rate(path, lambda _: {"last_search": _now(), "rate_limited": False})
         try:
             yield
         finally:

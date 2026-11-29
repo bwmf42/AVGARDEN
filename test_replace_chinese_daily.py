@@ -23,6 +23,7 @@ class ReplacementScanTest(unittest.TestCase):
         replacements = {
             "BACKFILL": False, "DRY_RUN": False, "SAVE_PATH": "/fixture",
             "DAILY_PAGES": 2, "BACKFILL_MAX_PAGES": 0,
+            "PENDING_FILE": os.path.join(self.stack.enter_context(tempfile.TemporaryDirectory()), "pending.json"),
         }
         for key, value in replacements.items():
             self.stack.enter_context(mock.patch.object(rc, key, value))
@@ -38,7 +39,7 @@ class ReplacementScanTest(unittest.TestCase):
         self.listing = self.stack.enter_context(mock.patch.object(forum, "get_list_until"))
         self.magnets = self.stack.enter_context(mock.patch.object(forum, "fetch_magnets_for_targets"))
         self.lib = dict(missing={"SNOS-279": {"target_dir": "SNOS-279-original"}},
-                        earliest=date(2020, 1, 1), existing_cn=0, total=1, no_nfo_date=0)
+                        ambiguous={}, earliest=date(2020, 1, 1), existing_cn=0, total=1, no_nfo_date=0)
         self.mocks["scan_library"].return_value = self.lib
         self.listing.return_value = [{"id": "SNOS-279"}, {"id": "OTHER-123"}, {"id": "SNOS-279"}]
         self.magnets.return_value = {"SNOS-279": {"magnet": "magnet:?xt=urn:btih:" + "a" * 40}}

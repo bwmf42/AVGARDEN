@@ -35,6 +35,8 @@ cfg/configs.json
 !title_translate_job.py
 !weekly_backfill_details.py
 !replace_chinese.py
+!replace_cn_job.py
+!replace_cn_install.py
 
 !tools/
 !tools/maintenance/

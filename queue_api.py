@@ -16,6 +16,7 @@ from queue_store import (
     clear_if_matches,
     clear_download_target,
     get_download_target,
+    guard_group_read,
     normalize_download_target,
     pop_first_matching,
     read_json,
@@ -976,7 +977,7 @@ def load_state():
 
 def save_state(items):
     """Save queue state with file lock protection."""
-    write_json(STATE_PATH, items)
+    write_json(STATE_PATH, items, group_read=guard_group_read())
 
 
 def is_stale_heal_ghost(item, *, qb_codes, is_locked, current_code) -> bool:
@@ -1007,7 +1008,7 @@ def is_stale_heal_ghost(item, *, qb_codes, is_locked, current_code) -> bool:
 
 def update_state(updater):
     """Update queue state atomically with file lock protection."""
-    return update_json(STATE_PATH, [], updater)
+    return update_json(STATE_PATH, [], updater, group_read=guard_group_read())
 
 def load_history():
     history = read_json(HISTORY_PATH, [])

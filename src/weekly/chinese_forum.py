@@ -918,7 +918,7 @@ def fetch_magnets_for_targets(
                 "title": item.get("titleZh") or item.get("title") or "",
                 "postDate": item.get("postDate") or "",
             }
-            _log(f"  magnet ok ({magnet[:60]}...)")
+            _log("  magnet available")
         else:
             _log(f"  no magnet in thread")
         if idx + 1 < len(hits):

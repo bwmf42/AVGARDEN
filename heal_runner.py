@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) or "/app")
 
+from queue_store import guard_group_read, write_json
 from translate_settings import redact_credentials, open_translation_request
 from src.log_writer import cleanup as log_cleanup
 from src.log_writer import write as log_write
@@ -122,6 +123,10 @@ def load_json(path: str, default: Any) -> Any:
 
 def save_json(path: str, data: Any) -> None:
     """Save JSON with file lock for STATE_PATH."""
+    if path == STATE_PATH and guard_group_read():
+        write_json(path, data, group_read=True)
+        return
+
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"

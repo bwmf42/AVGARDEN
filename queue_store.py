@@ -58,12 +58,31 @@ def _read_unlocked(path):
         return [line.strip() for line in file if line.strip()]
 
 
+def _guard_gid():
+    gid = os.environ.get("REPLACE_CN_GUARD_GID", "")
+    return int(gid) if gid.isascii() and gid.isdecimal() else 0
+
+
+def guard_group_read():
+    """Keep the live guard JSON readable after replacement in cutover deployments."""
+    return _guard_gid() > 0
+
+
+def apply_guard_mode(fd, group_read):
+    if group_read:
+        os.fchmod(fd, 0o640)
+        gid = _guard_gid()
+        if gid > 0 and os.geteuid() == 0:
+            os.fchown(fd, -1, gid)
+
+
 def _write_unlocked(path, items):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
+            apply_guard_mode(file.fileno(), group_read=True)
             for item in items:
                 file.write(str(item).strip() + "\n")
             file.flush()
@@ -74,12 +93,13 @@ def _write_unlocked(path, items):
             os.remove(tmp_path)
 
 
-def _write_json_unlocked(path, value):
+def _write_json_unlocked(path, value, *, group_read=False):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
+            apply_guard_mode(file.fileno(), group_read)
             json.dump(value, file, ensure_ascii=False, indent=2)
             file.flush()
             os.fsync(file.fileno())
@@ -100,9 +120,9 @@ def read_json(path, default):
             return default
 
 
-def write_json(path, value):
+def write_json(path, value, *, group_read=False):
     with _locked(path):
-        _write_json_unlocked(path, value)
+        _write_json_unlocked(path, value, group_read=group_read)
 
 
 def write_queue(path, items):
@@ -110,7 +130,7 @@ def write_queue(path, items):
         _write_unlocked(path, items)
 
 
-def update_json(path, default, updater):
+def update_json(path, default, updater, *, group_read=False):
     with _locked(path):
         value = default
         if os.path.exists(path):
@@ -120,7 +140,7 @@ def update_json(path, default, updater):
             except (OSError, ValueError):
                 value = default
         updated = updater(value)
-        _write_json_unlocked(path, updated)
+        _write_json_unlocked(path, updated, group_read=group_read)
         return updated
 
 

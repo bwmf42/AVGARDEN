@@ -1,0 +1,82 @@
+# 单样本审核模板。使用已准备好的候选镜像及专属挂载，按审批逐条运行命令。
+services:
+  replace-cn-fetch:
+    profiles: [replace-cn-sample]
+    image: ${REPLACE_CN_CANDIDATE_IMAGE:?}
+    entrypoint: [/app/venv/bin/python3, -B, -u, -m, src.replace_cn_sample, fetch]
+    command: ["--help"]
+    user: "${REPLACE_CN_UID:?}:${REPLACE_CN_GID:?}"
+    group_add: ["${REPLACE_CN_IPC_GID:?}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    read_only: true
+    healthcheck: {disable: true}
+    environment:
+      REPLACE_CN_IPC_GID: "${REPLACE_CN_IPC_GID:?}"
+      PEACH_REPLACEMENT_SERVER_UID: "${REPLACE_CN_PEACH_UID:?}"
+      PEACH_REPLACEMENT_SERVER_GID: "${REPLACE_CN_PEACH_GID:?}"
+    volumes:
+      - type: bind
+        source: ${AV_GARDEN_DATA_DIR:?}
+        target: /data
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_IPC_DIR:?}
+        target: /replace-ipc
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_GUARD_DIR:?}
+        target: /db
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_FETCH_STATE_DIR:?}
+        target: /replace-state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_FETCH_WORK_DIR:?}
+        target: /replace-work
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_APPROVAL_FILE:?}
+        target: /run/replace-cn-sample/approval.json
+        read_only: true
+        bind: {create_host_path: false}
+  replace-cn-install:
+    profiles: [replace-cn-sample]
+    image: ${REPLACE_CN_CANDIDATE_IMAGE:?}
+    entrypoint: [/app/venv/bin/python3, -B, -u, -m, src.replace_cn_sample, install]
+    command: ["--help"]
+    user: "0:0"
+    group_add: ["${REPLACE_CN_GID:?}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    read_only: true
+    healthcheck: {disable: true}
+    volumes:
+      - type: bind
+        source: ${AV_GARDEN_DATA_DIR:?}/${REPLACE_CN_SAMPLE_FOLDER:?}
+        target: /data/${REPLACE_CN_SAMPLE_FOLDER:?}
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_FETCH_WORK_DIR:?}
+        target: /replace-handoff
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_INSTALL_WORK_DIR:?}
+        target: /replace-install-work
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_INSTALL_STATE_DIR:?}
+        target: /replace-install-state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REPLACE_CN_APPROVAL_FILE:?}
+        target: /run/replace-cn-sample/approval.json
+        read_only: true
+        bind: {create_host_path: false}

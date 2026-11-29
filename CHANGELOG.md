@@ -6,6 +6,20 @@
 
 ## Unreleased
 
+- root 写入取件门禁文件时按 `REPLACE_CN_GUARD_GID` 立即设置属组，使取件服务可以直接读取新文件。
+
+- 库内中文换版识别 `-UC` 和 `UC` 中文标记。每日 115 作业可换版带同号 `-U` 伴随目录的原版，验证并删除备份后按交接身份逐文件清理伴随目录，完成回执列出已删目录。已有中文和其他同号歧义组合仍跳过。可临时设置 `REPLACE_CN_BACKFILL_SINCE` 按发帖日补扫 forum-103。
+
+- 每日 115 中文换版由只读取件和离线安装两服务完成，默认扫描 forum-103 前三页、每天最多换一部。保留原片权限和时间，换版验证失败自动恢复，成功后立即删除备份并发布完成记录。
+
+- 单样本取件按审批番号检查普通队列，仅允许目标的已完成或失败历史，队列缺失或格式异常时拒绝取件。
+
+- 单样本换版拆为非 root 只读取件和隔离的零能力 root 安装，通过核验交接件实现 zfuse 同路径换版与按请求回滚。交接使用取件自身的非零 GID，安装通过该附加组读取。备份和交换复制保留时间与权限，由 ZSpace 重新索引新文件。
+
+- 新增默认关闭的单样本换版验收命令，按批准的相对路径、原件、磁链及请求号持久限额。
+
+- 库内中文换版可由专用非 root 作业通过 Peach 私有 Unix socket 调度。默认关闭，切换后旧入口仅处理既有 qB 在途任务。作业先核验目标属主、目录和备份能力，绑定原磁链与请求，只读恢复不确定回执。支持同路径替换、来源登记及按请求号回滚。
+
 - Fix forum-103 list post dates: read the author column only (`title` for recent posts, plain text such as `2026-10-05` for older ones). Posts older than a week used to take the last-reply date or today, so a `CHINESE_FORUM_BACKFILL_SINCE` backfill never reached its stop date (a dry run paged 3651 pages over 34 hours). Listing also stops after 3 consecutive pages without new codes, since the site repeats its last page.
 
 - 按 Vigo 2026-11-16 的决定，标题/文本翻译锁定只用 DeepSeek；服务端拒绝 `mode=auto`，旧模式和环境变量均不能启用中继。Weekly、详情回填和自愈探测移除中继分支；旧 base/key/model 仅兼容保存并明确标注不生效，补充离线替身回归测试。

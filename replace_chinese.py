@@ -6,7 +6,7 @@
 - 一次性回补 CHINESE_FORUM_BACKFILL=1：按 BACKFILL_SINCE（或库 NFO 最早作品日）停列表，再定向进帖
 不再使用 sukebei 搜中文字幕。
 """
-import base64, json, os, re, time, random, shutil, subprocess, sys, urllib.parse, urllib.request
+import json, os, re, time, random, shutil, subprocess, sys, urllib.parse, urllib.request
 from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src.log_writer import write as log_write
@@ -15,13 +15,14 @@ from main_video import (
     collect_main_video_candidates,
     find_main_video,
 )
-from qb_file_selection import select_strict_largest_video, strict_priority_plan
+from qb_file_selection import magnet_info_hash, select_strict_largest_video, strict_priority_plan
 from qb_task_guard import DONE_QB_STATES, matching_qb_tasks
-from video_id import normalize_local_video_id
+from queue_store import apply_guard_mode, guard_group_read
+from video_id import normalize_local_video_id, normalize_video_id
 from weekly_watched_store import load_records as load_watched_records
 from weekly_store import atomic_write_json as atomic_write_weekly_json
 from weekly_store import update_json as update_weekly_json
-from weekly_store import weekly_update_lock
+from weekly_store import json_update_lock, weekly_update_lock
 
 SAVE_PATH = os.environ.get("SAVE_PATH", "/data")
 PROXY = os.environ.get("PROXY", "") or None
@@ -64,9 +65,9 @@ def has_cn_marker_for_avid(text, avid):
     compact = re.sub(r"[^A-Z0-9]", "", stem)
     for variant in code_variants(avid):
         code = variant.replace("-", "")
-        if code and re.search(rf"{re.escape(code)}(?:C|CH)(?![A-Z0-9])", compact):
+        if code and re.search(rf"{re.escape(code)}(?:C|CH|UC)(?![A-Z0-9])", compact):
             return True
-        if variant and re.search(rf"{re.escape(variant)}[\s._-]*(?:C|CH)(?=$|[^A-Z0-9])", stem):
+        if variant and re.search(rf"{re.escape(variant)}[\s._-]*(?:C|CH|UC)(?=$|[^A-Z0-9])", stem):
             return True
     return False
 
@@ -85,7 +86,7 @@ def text_has_avid(text, avid):
 
 def clean_avid(name):
     """Extract the searchable code from folder/torrent names like 857OMG-032."""
-    return normalize_local_video_id(name) or (name or "").strip().upper()
+    return normalize_local_video_id(name, include_uc=True) or (name or "").strip().upper()
 
 
 def format_size(size):
@@ -300,13 +301,14 @@ def validate_video_file(path):
     return result.returncode == 0 and "video" in (result.stdout or "").lower()
 
 
-def _atomic_write_json(path, payload):
+def _atomic_write_json(path, payload, *, group_read=False):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     temp_path = f"{path}.tmp-{os.getpid()}-{time.time_ns()}"
     try:
         with open(temp_path, "w", encoding="utf-8") as handle:
+            apply_guard_mode(handle.fileno(), group_read)
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -327,10 +329,13 @@ def write_media_provenance(target_dir, avid, torrent_hash, selected_file, destin
             "size": os.path.getsize(destination),
             "source": "forum-103",
             "torrentHash": torrent_hash,
-            "torrentFileIndex": selected_file["index"],
-            "torrentFilePath": selected_file["name"],
         },
     }
+    if "index" in selected_file:
+        payload["chineseMain"].update(torrentFileIndex=selected_file["index"], torrentFilePath=selected_file["name"])
+    else:
+        payload["chineseMain"].update(transport="115", cloudFileId=selected_file["file_id"],
+                                      cloudFilePath=selected_file["name"], cloudTaskId=selected_file["task_id"])
     _atomic_write_json(os.path.join(target_dir, MEDIA_PROVENANCE_FILE), payload)
 
 
@@ -395,7 +400,8 @@ def load_pending():
     return {}
 
 def save_pending(pending):
-    _atomic_write_json(PENDING_FILE, pending)
+
+    _atomic_write_json(PENDING_FILE, pending, group_read=guard_group_read())
 
 def update_weekly_magnet(avid, magnet):
     """更新 weekly.json 里该番号的 magnet 字段"""
@@ -486,6 +492,75 @@ def avid_exists_in_system(avid, target_dir=None):
         raise RuntimeError(f"Could not check replacement qB tasks for {avid}") from exc
 
     return False, None, ""
+
+
+def cloud_target_idle(avid, folder, *, strict=False):
+    """Cloud replacement never stops, removes or writes through a qB-owned original."""
+    from src.replace_cn_cloud import require
+    from pathlib import Path
+
+    def read_if_present(filename, default):
+        try:
+            with open(filename) as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            require(not strict, "queue visibility incomplete")
+            return default
+
+    state_path = Path(os.environ.get("STATE_PATH", QUEUE_FILE))
+    for setting, filename in (("QUEUE_PATH", "download_queue.txt"), ("CURRENT_PATH", "current_download.txt")):
+        path = Path(os.environ.get(setting, str(state_path.with_name(filename))))
+        try:
+            codes = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            require(not strict, "queue visibility incomplete")
+            codes = []
+        require(all(normalize_video_id(code) != avid for code in codes), "local worker owns this work")
+    queue = read_if_present(state_path, [])
+    require(isinstance(queue, list), "unreadable local queue")
+    active = {"pending", "processing", "queued", "downloading"}
+    require(not any(normalize_video_id(item.get("code")) == avid and item.get("status") in active
+                    for item in queue), "local queue owns this work")
+    pending = read_if_present(PENDING_FILE, {})
+    for item in pending.values():
+        code = item.get("avid") if isinstance(item, dict) else item
+        require(isinstance(code, str) and code.upper() != avid, "existing qB replacement")
+        if isinstance(item, dict):
+            require(item.get("target_dir") != folder, "existing qB replacement directory")
+    qb_target_idle(avid, folder)
+
+
+def qb_target_idle(avid, folder, *, companions=()):
+    from pathlib import Path
+    from src.replace_cn_cloud import require
+
+    response = qb_login().open(urllib.request.Request(f"{QB_URL}/api/v2/torrents/info"), timeout=10)
+    torrents = json.loads(response.read().decode())
+    require(isinstance(torrents, list), "unreadable qB state")
+    require(not matching_qb_tasks(torrents, avid, include_broken=True), "qB owns this work")
+    targets = [(Path(SAVE_PATH) / name).resolve() for name in (folder, *companions)]
+    for torrent in torrents:
+        content = torrent.get("content_path")
+        if not content and torrent.get("save_path") and torrent.get("name"):
+            content = os.path.join(torrent["save_path"], torrent["name"])
+        require(content and os.path.isabs(content), "unresolved qB path")
+        owned = Path(content).resolve()
+        require(all(target != owned and target not in owned.parents and owned not in target.parents
+                    for target in targets),
+                "qB owns this directory")
+
+
+def cloud_replacements(provider=None, workspace=None):
+    from src.replace_cn_cloud import CloudReplacements
+    journal = os.path.join(os.path.dirname(PENDING_FILE), "chinese_115_jobs.json")
+    return CloudReplacements(SAVE_PATH, journal, cloud_target_idle, validate_video_file,
+                             is_promo=is_promo_video, provider=provider, workspace=workspace)
+
+
+def peach_cloud_replacements(peach_service, workspace):
+    """Bind an explicitly provided private Peach service to the daily replacement scheduler."""
+    from src.replace_cn_cloud import PeachReplacementProvider
+    return cloud_replacements(PeachReplacementProvider(peach_service), workspace)
 
 
 def update_weekly_magnet_if_unwatched(avid, magnet):
@@ -582,21 +657,6 @@ def qb_add_magnet(avid, magnet, metadata_timeout=120):
     except Exception as e:
         log(f"  qB add error: {e}")
         return None, None
-
-
-def magnet_info_hash(magnet):
-    for value in urllib.parse.parse_qs(urllib.parse.urlsplit(magnet).query).get("xt", []):
-        if not value.lower().startswith("urn:btih:"):
-            continue
-        raw = value.rsplit(":", 1)[-1].strip()
-        if re.fullmatch(r"[0-9a-fA-F]{40}", raw):
-            return raw.lower()
-        if re.fullmatch(r"[A-Z2-7]{32}", raw.upper()):
-            try:
-                return base64.b32decode(raw.upper()).hex()
-            except ValueError:
-                return ""
-    return ""
 
 
 def pause_superseded_tasks(opener, torrents, avid, pending=None):
@@ -702,12 +762,29 @@ def read_nfo_premiered(dpath):
     return None
 
 
-def scan_library(save_path=None):
-    """扫描本地媒体库：earliest NFO 作品日 + 缺中文目录。"""
+def is_u_companion(name, code):
+    return (name.upper().endswith("-U") and normalize_local_video_id(name) == code
+            and normalize_local_video_id(name[:-2]) == code and not has_cn_marker_for_avid(name, code))
+
+
+def is_bare_original(name, code):
+    # Strict ID parsing excludes extra components. Local normalization also
+    # folds V editions and recognized source prefixes, so check the final character.
+    return (bool(code and normalize_video_id(name)) and name.strip().upper().endswith(code[-1])
+            and normalize_local_video_id(name) == code)
+
+
+def scan_library(save_path=None, cloud_records=None, *, capture_original=False):
+    """扫描本地媒体库：earliest NFO 作品日、缺中文番号和歧义目录。"""
+    from pathlib import Path
+    from src.replace_cn_cloud import installed_main, signature
+
     save_path = save_path or SAVE_PATH
     earliest = None
     missing = {}  # avid -> {target_dir, premiered}
-    existing_cn = 0
+    ambiguous = {}
+    groups = {}
+    existing_cn = 0  # 按已有中文的番号计数，每个同号目录组只计一次。
     total_with_video = 0
     no_nfo_date = 0
 
@@ -715,22 +792,25 @@ def scan_library(save_path=None):
         entries = sorted(os.listdir(save_path))
     except OSError as e:
         log(f"Cannot list SAVE_PATH {save_path}: {e}")
-        return {"earliest": None, "missing": {}, "existing_cn": 0, "total": 0, "no_nfo_date": 0}
+        return {"earliest": None, "missing": {}, "ambiguous": {},
+                "existing_cn": 0, "total": 0, "no_nfo_date": 0}
 
     for d in entries:
         if d.startswith("_") or d.startswith(".") or d in ("thumb",):
             continue
         dpath = os.path.join(save_path, d)
+        if capture_original and (d in ("艾薇", "incomplete") or os.path.islink(dpath)):
+            continue
         if not os.path.isdir(dpath):
             continue
         candidates = collect_main_video_candidates(dpath)
+        key = clean_avid(d)
+        premiered = read_nfo_premiered(dpath) if candidates else None
+        groups.setdefault(key, []).append((d, dpath, candidates, premiered))
         if not candidates:
             continue
-        mp4_files = [os.path.relpath(item["path"], dpath) for item in candidates]
 
         total_with_video += 1
-        search_avid = clean_avid(d)
-        premiered = read_nfo_premiered(dpath)
         if premiered:
             try:
                 pd = datetime.strptime(premiered, "%Y-%m-%d").date()
@@ -741,29 +821,48 @@ def scan_library(save_path=None):
         else:
             no_nfo_date += 1
 
-        if dir_has_cn_video(dpath, d, mp4_files, search_avid):
+    for key, group in groups.items():
+        video_dirs = [entry for entry in group if entry[2]]
+        if not video_dirs:
+            continue
+        record = (cloud_records or {}).get(key)
+        if any(installed_main(record, save_path, candidates)
+               or dir_has_cn_video(dpath, d, [os.path.relpath(item["path"], dpath) for item in candidates], key)
+               for d, dpath, candidates, _ in video_dirs):
             existing_cn += 1
             continue
 
-        key = (search_avid or d).upper()
-        # 同一番号多目录时保留第一个
-        if key not in missing:
-            missing[key] = {
-                "avid": key,
-                "target_dir": d,
-                "premiered": premiered or "",
-            }
+        target = video_dirs[0]
+        companions = []
+        if len(group) > 1:
+            originals = [entry for entry in video_dirs if is_bare_original(entry[0], key)]
+            if len(originals) == 1:
+                target = originals[0]
+                companions = [d for d, dpath, candidates, _ in group if d != target[0]
+                              and is_u_companion(d, key) and not os.path.islink(dpath)
+                              and (candidates or not dir_has_cn_video(dpath, d, [], key))]
+            if len(companions) != len(group) - 1:
+                ambiguous[key] = [d for d, _, _, _ in group]
+                log(f"  Skip {key}: ambiguous library directories {ambiguous[key]}")
+                continue
+
+        d, _, candidates, premiered = target
+        missing[key] = {"avid": key, "target_dir": d, "premiered": premiered or "", "companions": companions}
+        if capture_original and len(candidates) == 1:
+            path = Path(candidates[0]["path"])
+            missing[key]["original"] = (str(path.resolve()), signature(path))
 
     return {
         "earliest": earliest,
         "missing": missing,
+        "ambiguous": ambiguous,
         "existing_cn": existing_cn,
         "total": total_with_video,
         "no_nfo_date": no_nfo_date,
     }
 
 @preserve_library_dates
-def merge_completed_chinese():
+def merge_completed_chinese(*, sweep=True):
     """检查已下载完成的中文字幕版，合并到原文件夹"""
     import urllib.request
     pending = load_pending()
@@ -927,6 +1026,8 @@ def merge_completed_chinese():
 
     if merged:
         log(f"  Merged {merged} Chinese torrent(s)")
+    if not sweep:
+        return
     # 历史目录只在 qB 状态可确认时清理；活跃/做种目录全部保护。
     try:
         response = opener.open(urllib.request.Request(f"{QB_URL}/api/v2/torrents/info"), timeout=10)
@@ -1240,11 +1341,34 @@ def _refill_weekly_gaps():
     return refilled
 
 
+def dedicated_owner():
+    # The operator installs this marker under the existing admission lock at cutover.
+    # An unreadable or malformed marker must still fence the legacy submitter.
+    import stat
+    from pathlib import Path
+    path = Path(PENDING_FILE).with_name("replace-cn.owner")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or path.read_bytes() != b"standalone-v1\n":
+        raise ValueError("invalid replacement ownership marker")
+    return True
+
+
 def main(*, daily=False):
+    if dedicated_owner():
+        if daily:
+            merge_completed_chinese(sweep=False)  # finish only existing qB work
+        return 0
+    return _scan(daily=daily)
+
+
+def _scan(*, daily=False, cloud=None, daily_backfill_since=""):
     """Return nonzero on an incomplete scan so the daily watcher can retry."""
-    backfill = BACKFILL and not daily
+    backfill = bool(daily_backfill_since) if daily else BACKFILL
     dry_run = DRY_RUN and not daily
-    since = os.environ.get("CHINESE_FORUM_BACKFILL_SINCE", "").strip()
+    since = daily_backfill_since if daily else os.environ.get("CHINESE_FORUM_BACKFILL_SINCE", "").strip()
     if since and not daily:
         if not backfill:
             raise ValueError("CHINESE_FORUM_BACKFILL_SINCE requires CHINESE_FORUM_BACKFILL=1")
@@ -1258,7 +1382,7 @@ def main(*, daily=False):
     stats = dict(list=0, hits=0, added=0, skip=0, weekly_updated=0, no_magnet=0, fail=0)
     result = 1
     try:
-        result = _run_replacement(backfill, dry_run, since if backfill else "", stats)
+        result = _run_replacement(backfill, dry_run, since if backfill else "", stats, cloud)
         return result
     except Exception:
         stats["fail"] += 1
@@ -1272,7 +1396,46 @@ def main(*, daily=False):
             log_write("ReplaceCN", summary)
 
 
-def _run_replacement(backfill, dry_run, since, stats):
+def _add_qb_replacement(avid, target_dirname, magnet):
+    paused_hashes = []
+    try:
+        opener = qb_login()
+        response = opener.open(
+            urllib.request.Request(f"{QB_URL}/api/v2/torrents/info"),
+            timeout=10,
+        )
+        torrents = json.loads(response.read().decode())
+        paused_hashes = pause_superseded_tasks(opener, torrents, avid, load_pending())
+    except Exception as exc:
+        log(f"  {avid}: could not pause superseded task(s): {exc}")
+        return False
+
+    torrent_hash, selected = qb_add_magnet(avid, magnet)
+    if torrent_hash:
+        log(f"  {avid}: added Chinese magnet to qB ({torrent_hash[:12]})")
+        update_weekly_magnet(avid, magnet)
+        pending = load_pending()
+        pending[torrent_hash] = {
+            "avid": avid,
+            "target_dir": target_dirname,
+            "source": "forum-103",
+            "added_at": datetime.now().astimezone().isoformat(),
+            "superseded_hashes": paused_hashes,
+            "strictSelectionApplied": bool(selected),
+            "strictSelectionAt": datetime.now().astimezone().isoformat() if selected else "",
+        }
+        save_pending(pending)
+        return True
+    try:
+        resume_qb_tasks(opener, paused_hashes)
+    except Exception as exc:
+        log(f"  {avid}: failed to resume original task(s): {exc}")
+    log(f"  {avid}: failed to add to qB")
+    return False
+
+
+def _run_replacement(backfill, dry_run, since, stats, cloud=None):
+    from src.replace_cn_cloud import Refused
     from src.weekly import chinese_forum  # lazy: merge/sweep 不依赖论坛模块
 
     mode = "backfill" if backfill else "daily"
@@ -1281,25 +1444,36 @@ def _run_replacement(backfill, dry_run, since, stats):
     chinese_forum.set_proxy(PROXY)
 
     # 0. 先合并已完成的中文字幕版
-    if not dry_run:
+    if not dry_run and cloud is None:
         merge_completed_chinese()
-    else:
-        log("DRY_RUN: skip merge_completed_chinese")
+
+    cloud_failures = cloud.reconcile(log) if cloud is not None and not dry_run else 0
+    stats["fail"] += cloud_failures
+    # An absent adapter may not convert an outstanding or rolled-back 115 job into a qB add.
+    journal = cloud if cloud is not None else cloud_replacements()
+    reserved = journal.records()
 
     # 1. 扫本地库
-    lib = scan_library(SAVE_PATH)
-    missing = lib["missing"]
+    lib = scan_library(SAVE_PATH, reserved, capture_original=cloud is not None)
+    missing = {code: item for code, item in lib["missing"].items() if code not in reserved}
+    stats["skip"] += len(lib["ambiguous"])
+    if not getattr(cloud, "supports_companions", False):
+        for code, item in list(missing.items()):
+            if item.get("companions"):
+                del missing[code]
+                stats["skip"] += 1
+                log(f"  Skip {code}: companion directories require daily handoff")
     existing_cn = lib["existing_cn"]
     earliest = lib["earliest"]
     log(
         f"Library: total_video_dirs={lib['total']} existing_cn={existing_cn} "
-        f"missing_cn={len(missing)} no_nfo_date={lib['no_nfo_date']} "
+        f"missing_cn={len(lib['missing'])} reserved_115={len(reserved)} eligible={len(missing)} no_nfo_date={lib['no_nfo_date']} "
         f"earliest_premiered={earliest.isoformat() if earliest else None}"
     )
 
     if not missing:
-        log("No missing Chinese items in library; done")
-        return 0
+        log("No eligible library replacements this pass")
+        return int(bool(cloud_failures))
 
     # 2. 论坛列表
     stop_date = None
@@ -1355,7 +1529,7 @@ def _run_replacement(backfill, dry_run, since, stats):
     )
     log(f"Magnets fetched: {len(magnets)}")
 
-    # 5. 加入 qB
+    # 5. Submit the selected magnet through the active replacement transport.
     added = 0
     existing_qb = 0
     add_failed = 0
@@ -1378,7 +1552,7 @@ def _run_replacement(backfill, dry_run, since, stats):
         if exists:
             log(f"  Skip {avid}: already in {location} ({reason})")
             # 尝试更新 Weekly 未看磁链（不添加下载）
-            updated, update_reason = (False, "dry run") if dry_run else update_weekly_magnet_if_unwatched(avid, magnet)
+            updated, update_reason = (False, "dry run") if dry_run or cloud is not None else update_weekly_magnet_if_unwatched(avid, magnet)
             if updated:
                 weekly_updated += 1
                 log(f"    → Updated weekly magnet for {avid}")
@@ -1388,52 +1562,57 @@ def _run_replacement(backfill, dry_run, since, stats):
             log(f"DRY_RUN would add {avid}: target={os.path.join(SAVE_PATH, target_dirname)} magnet={magnet[:70]}...")
             added += 1
             continue
-        paused_hashes = []
-        try:
-            opener = qb_login()
-            response = opener.open(
-                urllib.request.Request(f"{QB_URL}/api/v2/torrents/info"),
-                timeout=10,
-            )
-            torrents = json.loads(response.read().decode())
-            paused_hashes = pause_superseded_tasks(opener, torrents, avid, load_pending())
-        except Exception as exc:
-            log(f"  {avid}: could not pause superseded task(s): {exc}")
-            add_failed += 1
-            continue
-
-        torrent_hash, selected = qb_add_magnet(avid, magnet)
-        if torrent_hash:
-            log(f"  {avid}: added Chinese magnet to qB ({torrent_hash[:12]})")
-            update_weekly_magnet(avid, magnet)
-            pending = load_pending()
-            pending[torrent_hash] = {
-                "avid": avid,
-                "target_dir": target_dirname,
-                "source": "forum-103",
-                "added_at": datetime.now().astimezone().isoformat(),
-                "superseded_hashes": paused_hashes,
-                "strictSelectionApplied": bool(selected),
-                "strictSelectionAt": datetime.now().astimezone().isoformat() if selected else "",
-            }
-            save_pending(pending)
-            added += 1
-        else:
+        if cloud is not None:
             try:
-                resume_qb_tasks(opener, paused_hashes)
+                companions = missing[avid].get("companions") or ()
+                options = {"companions": companions} if companions else {}
+                if cloud.start(avid, target_dirname, magnet, missing[avid].get("original"), **options):
+                    added += 1
+                else:
+                    existing_qb += 1
             except Exception as exc:
-                log(f"  {avid}: failed to resume original task(s): {exc}")
-            add_failed += 1
-            log(f"  {avid}: failed to add to qB")
+                reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+                if isinstance(exc, Refused) and reason in (
+                    "ambiguous library directory", "ambiguous local video", "target already has Chinese video",
+                ):
+                    log(f"  Skip {avid}: 115 replacement refused ({reason})")
+                    stats["skip"] += 1
+                else:
+                    log(f"  {avid}: 115 replacement deferred ({reason})")
+                    add_failed += 1
+            continue
+        # Serialize the transport decision with 115 intent creation, including
+        # concurrent manual and scheduled scans launched with different adapters.
+        with json_update_lock(str(journal.journal)):
+            if dedicated_owner() or avid in journal.records():
+                existing_qb += 1
+                continue
+            if _add_qb_replacement(avid, target_dirname, magnet):
+                added += 1
+            else:
+                add_failed += 1
         time.sleep(random.uniform(2, 5))
 
-    stats.update(added=added, skip=existing_qb, weekly_updated=weekly_updated,
-                 no_magnet=no_magnet, fail=add_failed)
+    stats.update(added=added, skip=stats["skip"] + existing_qb, weekly_updated=weekly_updated,
+                 no_magnet=no_magnet, fail=add_failed + cloud_failures)
     # Weekly 元数据仍由原有每日路径补齐；回补/演练不写入。
-    if not backfill and not dry_run:
+    if cloud is None and not backfill and not dry_run:
         _refill_weekly_gaps()
-    return 1 if add_failed or getattr(client, "request_failed", False) else 0
+    return 1 if stats["fail"] or getattr(client, "request_failed", False) else 0
+
+
+def cli(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rollback-115", metavar="REQUEST_ID", help="restore the recorded original")
+    args = parser.parse_args(argv)
+    if args.rollback_115:
+        if dedicated_owner():
+            raise ValueError("use the dedicated job for rollback")
+        cloud_replacements().rollback(args.rollback_115)
+        return 0
+    return main()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())
