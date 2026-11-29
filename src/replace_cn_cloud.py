@@ -232,19 +232,23 @@ def installed_main(job, library, candidates):
 
 
 def copy_verified(source, output, size, checksum, sha1=""):
+    """Copy the expected byte count. None selects a length-only local copy."""
     received = 0
-    actual = hashlib.sha256()
+    actual = hashlib.sha256() if checksum is not None or sha1 else None
     remote = hashlib.sha1() if sha1 else None
     for block in iter(lambda: source.read(1024 * 1024), b""):
         received += len(block)
         require(received <= size, "received too many bytes")
-        actual.update(block)
+        if actual is not None:
+            actual.update(block)
         if remote is not None:
             remote.update(block)
         output.write(block)
-    result = actual.hexdigest()
-    require(received == size and (checksum or sha1) and (not checksum or result == checksum)
-            and (remote is None or remote.hexdigest() == sha1), "incomplete or wrong file")
+    require(received == size, "incomplete or wrong file")
+    result = actual.hexdigest() if actual is not None else ""
+    if actual is not None:
+        require((checksum or sha1) and (not checksum or result == checksum)
+                and (remote is None or remote.hexdigest() == sha1), "incomplete or wrong file")
     output.flush()
     os.fsync(output.fileno())
     return result
@@ -301,6 +305,7 @@ VIDEO_EXTENSIONS = {
 
 class CloudReplacements:
     supports_companions = False
+    verify_media_contents = True
 
     def __init__(self, library, journal, guard, validate, *, is_promo, provider=None, workspace=None):
         self.library = Path(library).resolve()
@@ -378,6 +383,9 @@ class CloudReplacements:
     def describe_request(self, job, magnet):
         pass
 
+    def matches_media_digest(self, path, checksum):
+        return not self.verify_media_contents or digest(path) == checksum
+
     def check_target(self, code, folder, companions):
         self.guard(code, folder)
 
@@ -413,7 +421,7 @@ class CloudReplacements:
             work = self.workspace_for(dict(workspace=str(self.workspace), request_id=request_id))
             directory = directory_identity(path.parent)
             access = self.check_original_access(path, work.parent, probe=True)
-            original_hash = digest(path)
+            original_hash = digest(path) if self.verify_media_contents else ""
             require(before == signature(path), "original changed during identification")
             self.check_original_access(path, self.workspace, access)
             job = dict(code=code, folder=folder, path=str(path.relative_to(self.library)),
@@ -503,7 +511,7 @@ class CloudReplacements:
         work = self.workspace_for(job)
         access = self.check_original_access(path, work, job.get("access"))
         if "access" not in job:
-            require(digest(path) == job["old_sha256"], "legacy original content changed")
+            require(self.matches_media_digest(path, job["old_sha256"]), "legacy original content changed")
             job["access"] = access
             job["directory"] = directory_identity(path.parent)
             self.save(jobs)
@@ -512,8 +520,9 @@ class CloudReplacements:
             new_hash = receive(stream, stage, item.size, item.sha256, item.sha1)
         require(new_hash != job["old_sha256"], "remote file matches original")
         job["received_sha256"] = new_hash
-        require(self.validate(str(stage)), "local main video validation failed")
-        verify_full_decode(stage)
+        if self.verify_media_contents:
+            require(self.validate(str(stage)), "local main video validation failed")
+            verify_full_decode(stage)
         return True
 
     def prepare_install(self, jobs, job):
@@ -522,8 +531,10 @@ class CloudReplacements:
         stage, backup = work / "incoming.mp4", work / "original"
         self.check_original_access(path, work, job["access"])
         original_info = path.lstat()
+        checksum = job["old_sha256"] if self.verify_media_contents else None
         with path.open("rb") as old:
-            receive(old, backup, job["original"][2], job["old_sha256"])
+            receive(old, backup, job["original"][2], checksum)
+            require(stat_signature(os.fstat(old.fileno())) == job["original"], "original changed during backup")
         preserve_access(path, backup)
         os.utime(backup, ns=(original_info.st_atime_ns, original_info.st_mtime_ns))
         preserve_access(path, stage)
@@ -539,7 +550,8 @@ class CloudReplacements:
         # sibling, then persist its exact inode before allowing the final rename.
         slot = target.with_name(f"._avgarden-{job['request_id']}-{field}.part")
         if field in job:
-            require(signature(slot) == job[field] and digest(slot) == checksum, "local swap copy changed")
+            require(signature(slot) == job[field] and self.matches_media_digest(slot, checksum),
+                    "local swap copy changed")
             return slot
         intent = field + "_reserved"
         if not job.get(intent):
@@ -554,7 +566,10 @@ class CloudReplacements:
         source_info = source.lstat()
         fd = os.open(slot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output, source.open("rb") as handle:
-            copy_verified(handle, output, source_info.st_size, checksum)
+            expected = stat_signature(source_info)
+            require(stat_signature(os.fstat(handle.fileno())) == expected, "swap source changed")
+            copy_verified(handle, output, source_info.st_size, checksum if self.verify_media_contents else None)
+            require(stat_signature(os.fstat(handle.fileno())) == expected, "swap source changed")
         preserve_access(source, slot)
         os.utime(slot, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
         sync_file(slot)
@@ -587,19 +602,19 @@ class CloudReplacements:
         witness = work / "original"
         if "access" not in job:
             require(witness.is_file() and signature(witness) == job["backup"]
-                    and digest(witness) == old_hash, "legacy access evidence unavailable")
+                    and self.matches_media_digest(witness, old_hash), "legacy access evidence unavailable")
             job["access"] = access_identity(witness)
             job["directory"] = directory_identity(path.parent)
             self.save(jobs)
         check_access(path, work, job["access"])
         if not restore:
             require(access_identity(witness) == job["access"], "backup access changed")
-            require(signature(work / "original") == job["backup"] and digest(work / "original") == old_hash,
-                    "backup changed")
+            require(signature(witness) == job["backup"] and self.matches_media_digest(witness, old_hash), "backup changed")
         if signature(path) != after:
-            require(signature(path) == before and digest(path) == before_hash,
+            require(signature(path) == before and self.matches_media_digest(path, before_hash),
                     "destination changed before exchange")
-            require(signature(source) == private_identity and digest(source) == after_hash, "source changed before exchange")
+            require(signature(source) == private_identity and self.matches_media_digest(source, after_hash),
+                    "source changed before exchange")
             with self.preserve_folder(self.library / job["folder"]):
                 self.guard(job["code"], job["folder"])
                 require(self.destination(job) == path and signature(path) == before and
@@ -623,7 +638,7 @@ class CloudReplacements:
                     require(access_identity(slot) == job["access"], "local copy access changed")
                     os.replace(slot, path)
                     after = job[field]
-        require(signature(path) == after and digest(path) == after_hash, "exchange not confirmed")
+        require(signature(path) == after and self.matches_media_digest(path, after_hash), "exchange not confirmed")
         check_access(path, work, job["access"])
         sync_dir(path.parent)
         if not restore and field in job and (work / "incoming.mp4").exists():

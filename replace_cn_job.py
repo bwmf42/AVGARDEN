@@ -63,6 +63,7 @@ def normalize_skip_code(value):
 class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
     handoff_fields = DAILY_HANDOFF_FIELDS
     supports_companions = True
+    verify_media_contents = False
     terminal_phases = cloud.CloudReplacements.terminal_phases + ("completed", "stalled")
 
     def __init__(self, library, journal, workspace, provider, done, limit):
@@ -129,6 +130,10 @@ class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
             # not record the magnet digest or use the daily installer protocol.
             return
         if job["phase"] == "awaiting_receipt":
+            # Publish at most one handoff at a time so download copies and
+            # installation copies do not contend for the library disk.
+            if any(row["phase"] in ("staged", "completing") for row in jobs.values()):
+                return
             staged = self.stage_receipt(jobs, job)
             if staged:
                 self.finish_stage(jobs, job)
@@ -152,8 +157,7 @@ class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
             work = self.workspace_for(job)
             staged = work / "incoming.mp4"
             if os.path.lexists(staged):
-                require(cloud.signature(staged) == job["staged"]
-                        and cloud.digest(staged) == job["received_sha256"], "staged file changed")
+                require(cloud.signature(staged) == job["staged"], "staged file changed")
                 staged.unlink()
             sync_dir(work)
             job.update(phase="completed", completed_at=datetime.now(timezone.utc).isoformat())

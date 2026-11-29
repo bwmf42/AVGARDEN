@@ -418,8 +418,10 @@ class DailyReplacement(unittest.TestCase):
         handoff = self.work / job["request_id"] / "handoff.json"
         record = json.loads(handoff.read_text())
         record.pop("companions")
+        record["old_sha256"] = self.old_sha
         handoff.write_text(json.dumps(record))
         job.pop("companions")
+        job["old_sha256"] = self.old_sha
         self.fetcher.save({CODE: job})
         self.assertEqual(self.fetch_tick(once=False), 0)
         self.assertEqual(self.install(), "installed")
@@ -509,10 +511,14 @@ class DailyReplacement(unittest.TestCase):
         key = self.fetcher.records()[second]["request_id"]
         item = replace_fields(self.service.item(), path=f"{second}-C.mp4")
         self.service.publish(cloud.Receipt(key, HASH, "new-task-" + key, "complete", (item,)))
+        with patch.object(self.service, "open_file") as open_file:
+            self.assertEqual(self.fetch_tick(once=False), 0)
+            open_file.assert_not_called()
+        self.assertEqual(self.fetcher.records()[second]["phase"], "awaiting_receipt")
+        self.assertEqual(self.install(), "installed")
         with patch.object(self.service, "open_file", side_effect=lambda *_: (self.service.root / "new-file").open("rb")):
             self.assertEqual(self.fetch_tick(once=False), 0)
-        # Request IDs are random, so either staged job may be installed first.
-        self.assertEqual(self.install(), "installed")
+        self.assertEqual(self.fetcher.records()[second]["phase"], "staged")
         self.assertIsNone(self.install())
         self.assertEqual(len(list(self.done.iterdir())), 1)
         installed = self.tx.records()
@@ -532,15 +538,15 @@ class DailyReplacement(unittest.TestCase):
         self.assertFalse((self.work / key / "handoff.json").exists())
         self.assertEqual(cloud.signature(self.target), self.old_signature)
 
-    def test_original_sha_changed_even_when_signature_matches(self):
+    def test_original_size_changed_since_handoff(self):
         self.request_ready()
         data = self.target.read_bytes()
-        self.target.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.target.write_bytes(data + b"changed")
         os.utime(self.target, ns=(self.file_time, self.file_time))
-        self.assertEqual(cloud.signature(self.target), self.old_signature)
+        self.assertNotEqual(cloud.signature(self.target), self.old_signature)
         self.assertEqual(self.install(), "failed")
         self.assertEqual(self.tx.records()[CODE]["phase"], "failed")
-        self.assertEqual(self.target.read_bytes()[:-1], data[:-1])
+        self.assertEqual(self.target.read_bytes(), data + b"changed")
         self.assertEqual(list(self.done.iterdir()), [])
 
     def test_tampered_handoff_refused_before_install(self):
@@ -573,10 +579,32 @@ class DailyReplacement(unittest.TestCase):
         self.assertEqual(cloud.signature(self.target), self.old_signature)
         self.assertEqual(list(self.done.iterdir()), [])
 
-    def test_failed_post_swap_decode_restores_and_keeps_backup(self):
+    def test_daily_completes_without_probing_decoding_or_rereading_media(self):
+        unexpected = AssertionError("unexpected media probe, decode or integrity pass")
+        item = self.service.item()
+        with patch.object(self.service, "item", return_value=item), \
+                patch.object(cloud, "digest", side_effect=unexpected), \
+                patch.object(cloud, "digest_stream", side_effect=unexpected), \
+                patch.object(cloud, "verify_full_decode", side_effect=unexpected), \
+                patch.object(self.fetcher, "validate", side_effect=unexpected), \
+                patch.object(self.tx, "validate", side_effect=unexpected):
+            job = self.request_ready()
+            self.assertEqual(job["old_sha256"], "")
+            self.assertEqual(self.install(), "installed")
+            self.assertEqual(self.fetch_tick(once=False), 0)
+        self.assertEqual(self.fetcher.records()[CODE]["phase"], "completed")
+        self.assertEqual(cloud.digest(self.target), self.new_sha)
+
+    def test_failed_post_swap_identity_check_restores_and_keeps_backup(self):
         companion = self.add_original(CODE + "-U")
         job = self.request_ready()
-        with patch.object(cloud, "verify_full_decode", side_effect=cloud.Refused("fixture decode failed")):
+        verify_install = self.tx.verify_install
+
+        def change_mtime_before_verification(rows, record):
+            os.utime(self.target, ns=(self.file_time + 1000, self.file_time + 1000))
+            verify_install(rows, record)
+
+        with patch.object(self.tx, "verify_install", side_effect=change_mtime_before_verification):
             self.assertEqual(self.install(), "failed")
         self.assertEqual(cloud.digest(self.target), self.old_sha)
         self.assertEqual(cloud.digest(self.install_work / job["request_id"] / "original"), self.old_sha)
@@ -589,7 +617,7 @@ class DailyReplacement(unittest.TestCase):
         self.assertEqual(cloud.digest(companion), self.old_sha)
         self.assertNotIn("companions_delete_pending_at", self.tx.records()[CODE])
 
-    def test_digest_failure_immediately_after_rename_rolls_back(self):
+    def test_size_failure_immediately_after_rename_rolls_back(self):
         job = self.request_ready()
         replace = os.replace
         corrupted = False
@@ -600,8 +628,8 @@ class DailyReplacement(unittest.TestCase):
             if Path(dst) == self.target and not corrupted:
                 corrupted = True
                 original = self.target.stat()
-                data = self.target.read_bytes()
-                self.target.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                with self.target.open("ab") as stream:
+                    stream.write(b"changed")
                 os.utime(self.target, ns=(original.st_atime_ns, original.st_mtime_ns))
 
         with patch.object(os, "replace", side_effect=corrupt_after_rename):

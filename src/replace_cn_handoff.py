@@ -155,7 +155,8 @@ class HandoffPublisher:
                     "handoff changed")
             cloud.sync_dir(work)  # also seals a rename interrupted before fsync
             return
-        require(cloud.digest(work / "incoming.mp4") == record["received_sha256"], "staged digest changed")
+        require(self.matches_media_digest(work / "incoming.mp4", record["received_sha256"]),
+                "staged digest changed")
         publish_json(handoff, record, 0o640)
 
 

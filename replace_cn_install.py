@@ -34,7 +34,10 @@ def validate_handoff(record, request):
     access = record["access"]
     require(access[:2] == [0, 0] and 0 <= access[2] <= 0o777 and not access[2] & 0o002,
             "invalid original permissions")
-    for key, length in (("old_sha256", 64), ("info_hash", 40), ("magnet_sha256", 64)):
+    old_sha256 = record["old_sha256"]
+    require(isinstance(old_sha256, str) and (old_sha256 == "" or re.fullmatch(r"[0-9a-f]{64}", old_sha256)),
+            "invalid original digest")
+    for key, length in (("info_hash", 40), ("magnet_sha256", 64)):
         value = record[key]
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]+", value) and len(value) == length,
                 "invalid handoff source digest")
@@ -44,12 +47,13 @@ def validate_handoff(record, request):
             and all(isinstance(item[key], str) for key in item.keys() - {"size"})
             and all(not item.get(key) or re.fullmatch(r"[0-9a-f]+", item[key]) and len(item[key]) == length
                     for key, length in (("sha256", 64), ("sha1", 40))), "invalid handoff file")
-    return record["old_sha256"], record["info_hash"]
+    return old_sha256, record["info_hash"]
 
 
 class DailyInstall(cloud.CloudReplacements):
     preserve_folder = staticmethod(preserve_sample_folder)
     keep_rollback_copy = True
+    verify_media_contents = False
     pending_phases = ("importing", "installing", "verifying", "rolling_back", "verified")
 
     def __init__(self, library, handoff, work, state, owner, limit):
@@ -74,8 +78,7 @@ class DailyInstall(cloud.CloudReplacements):
     def verify_original(self, job):
         path = self.destination(job)
         require(self.job_original(job) == path
-                and cloud.signature(path) == job["original"] and cloud.access_identity(path) == job["access"]
-                and cloud.digest(path) == job["old_sha256"] and cloud.signature(path) == job["original"]
+                and cloud.signature(path) == job["original"]
                 and cloud.access_identity(path) == job["access"], "original changed since handoff")
         require(not rc.dir_has_cn_video(str(path.parent), job["folder"], [path.name], job["code"]),
                 "target already has Chinese video")
@@ -125,7 +128,7 @@ class DailyInstall(cloud.CloudReplacements):
             path = self.destination(job)
             actual = cloud.signature(path)
             installed = job.get("local_install", job["staged"])
-            if actual[:2] != installed[:2] or (actual == installed and cloud.digest(path) == job["received_sha256"]):
+            if actual[:2] != installed[:2] or actual == installed:
                 raise
             self.rollback_failed_install(rows, job)
 
@@ -134,7 +137,7 @@ class DailyInstall(cloud.CloudReplacements):
         current = cloud.signature(path)
         installed = job.get("local_install", job["staged"])
         require(current[:2] == installed[:2], "cannot roll back an unknown target")
-        job.update(phase="rolling_back", rollback_from=[current, cloud.digest(path)])
+        job.update(phase="rolling_back", rollback_from=[current, ""])
         self.save(rows)
         self.exchange(rows, job)
 
@@ -142,10 +145,7 @@ class DailyInstall(cloud.CloudReplacements):
         path = self.destination(job)
         expected = job.get("local_install", job["staged"])
         try:
-            require(cloud.signature(path) == expected and cloud.digest(path) == job["received_sha256"],
-                    "installed video identity or digest changed")
-            require(self.validate(str(path)), "installed video validation failed")
-            cloud.verify_full_decode(path)
+            require(cloud.signature(path) == expected, "installed video identity changed")
         except Exception as exc:
             rc.log(f"115 install {job['request_id']}: {str(exc) if isinstance(exc, cloud.Refused) else type(exc).__name__}")
             self.rollback_failed_install(rows, job)
@@ -158,13 +158,11 @@ class DailyInstall(cloud.CloudReplacements):
         backup = self.workspace_for(job) / "original"
         backup_exists = os.path.lexists(backup)
         if backup_exists:
-            require(cloud.signature(backup) == job["backup"] and cloud.digest(backup) == job["old_sha256"],
-                    "original backup changed")
+            require(cloud.signature(backup) == job["backup"], "original backup changed")
         else:
             require("backup_delete_pending_at" in job, "original backup missing before deletion intent")
         expected = job.get("local_install", job["staged"])
-        require(cloud.signature(path) == expected and cloud.digest(path) == job["received_sha256"],
-                "target changed before marking")
+        require(cloud.signature(path) == expected, "target changed before marking")
         with self.preserve_folder(path.parent):
             item = job["file"]
             rc.write_media_provenance(path.parent, job["code"], job["info_hash"],
@@ -177,8 +175,7 @@ class DailyInstall(cloud.CloudReplacements):
         if "backup_delete_pending_at" not in job:
             job["backup_delete_pending_at"] = datetime.now(timezone.utc).isoformat()
             self.save(rows)
-        require(cloud.signature(path) == expected and cloud.digest(path) == job["received_sha256"]
-                and cloud.signature(path) == expected, "target changed before backup deletion")
+        require(cloud.signature(path) == expected, "target changed before backup deletion")
         if backup_exists:
             backup.unlink()
         cloud.sync_dir(backup.parent)
@@ -240,7 +237,6 @@ class DailyInstall(cloud.CloudReplacements):
         verify_companions(companions, job["code"], job["folder"])
         path = self.destination(job)
         require(cloud.signature(path) == job.get("local_install", job["staged"])
-                and cloud.digest(path) == job["received_sha256"]
                 and rc.dir_has_cn_video(str(path.parent), job["folder"], [path.name], job["code"]),
                 "installed Chinese video changed before companion deletion")
         if "companions_delete_pending_at" not in job:
@@ -287,9 +283,8 @@ class DailyInstall(cloud.CloudReplacements):
             path = self.destination(job)
             if cloud.signature(path) == job["original"]:
                 self.verify_original(job)
-                with self.transfer(job["request_id"]) as (record, stream, _):
-                    require(job["handoff"] == record and cloud.digest_stream(stream) == job["received_sha256"],
-                            "handoff changed since installation reservation")
+                with self.transfer(job["request_id"]) as (record, _, _):
+                    require(job["handoff"] == record, "handoff changed since installation reservation")
             self.exchange(rows, job)
         if job["phase"] == "rolling_back":
             self.exchange(rows, job)
