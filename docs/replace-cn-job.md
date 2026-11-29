@@ -21,6 +21,12 @@
 
 安装重启按 journal 恢复清理。若进程在移除空目录与恢复 mtime 之间被强制终止，重启会补齐清理记录，库根 mtime 可能保留删除时间。处理完所有伴随目录后登记 `companions_deleted_at`，通过 `done/<请求号>.json` 原子发布已删目录名 `companions_deleted`，模式 `0644`。完成目录须预建为 `0:0`、`0755`，并单独只读挂载给取件服务。
 
+### 跳过名单与卡住的请求
+
+在取件状态目录的 `skip-codes.json` 中列出已下载或需跳过的番号，例如 `["DEMO-036", " demo-037-UC "]`。默认容器路径为 `/replace-state/skip-codes.json`，可用 `REPLACE_CN_SKIP_CODES_FILE` 指定其他文件。每次尝试提交前都会重读名单，按规范化后的番号匹配。文件缺失视为空名单，非法 JSON 或非字符串数组会报错。
+
+每日取件请求处于 `awaiting_receipt`、状态查询查不到回执且距创建超过 `REPLACE_CN_STALL_HOURS` 时，登记为 `stalled` 并记录 `stalled_at`。此变量须为正整数，默认 6 小时。`running` 回执代表下载中，继续轮询。`stalled` 释放当天的取件额度并停止轮询，原番号保留在 journal 中，后续扫描仍会跳过该番号，需人工处理。
+
 ### 切换条件
 
 1. 保持 guard 为与普通 Worker 同步变化的实时目录视图。两份队列 txt 的写入模式为 `0640`。启用模板时，普通 Worker、Queue API、自愈及 pending 写入使用同一 guard 配置，保留 JSON 的组读权限。切换时核对现存四份文件和后续原子替换文件的属组、可读性和目录遍历权限。`REPLACE_CN_GUARD_GID` 须对应实际文件的读组。

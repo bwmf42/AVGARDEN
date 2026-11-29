@@ -32,6 +32,9 @@ services:
       CHINESE_FORUM_DAILY_PAGES: "3"
       # REPLACE_CN_BACKFILL_SINCE: "2026-09-01"
       REPLACE_CN_DAILY_LIMIT: "${REPLACE_CN_DAILY_LIMIT:-1}"
+      REPLACE_CN_STALL_HOURS: "${REPLACE_CN_STALL_HOURS:-6}"
+      # 跳过名单默认在 /replace-state/skip-codes.json（宿主机的取件状态目录）。
+      # REPLACE_CN_SKIP_CODES_FILE: /replace-state/skip-codes.json
       PEACH_REPLACEMENT_SOCKET: /replace-ipc/bridge.sock
       PEACH_REPLACEMENT_SERVER_UID: "${REPLACE_CN_PEACH_UID:?}"
       PEACH_REPLACEMENT_SERVER_GID: "${REPLACE_CN_PEACH_GID:?}"

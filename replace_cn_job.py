@@ -18,6 +18,7 @@ from src.replace_cn_cloud import require, sync_dir
 from src.replace_cn_handoff import (DAILY_HANDOFF_FIELDS, HandoffPublisher, env_positive, local_day,
                                     read_completion, target_queue_idle, verify_companions, verify_daily_path)
 from src.replace_cn_socket import PeachSocketProvider
+from video_id import normalize_local_video_id, normalize_video_id
 from weekly_store import atomic_write_json
 
 
@@ -55,20 +56,42 @@ def dedicated_guard(code, folder, *, companions=()):
     rc.qb_target_idle(code, folder, companions=companions)
 
 
+def normalize_skip_code(value):
+    return normalize_video_id(value) or normalize_local_video_id(value, include_uc=True)
+
+
 class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
     handoff_fields = DAILY_HANDOFF_FIELDS
     supports_companions = True
-    terminal_phases = cloud.CloudReplacements.terminal_phases + ("completed",)
+    terminal_phases = cloud.CloudReplacements.terminal_phases + ("completed", "stalled")
 
     def __init__(self, library, journal, workspace, provider, done, limit):
         super().__init__(library, journal, dedicated_guard, rc.validate_video_file,
                          is_promo=rc.is_promo_video, workspace=workspace, provider=provider)
         self.done = done
         self.limit = limit
+        self.stall_hours = env_positive("REPLACE_CN_STALL_HOURS", "6")
+
+    def start(self, code, folder, magnet, scanned_original, *, companions=()):
+        path = Path(os.environ.get("REPLACE_CN_SKIP_CODES_FILE", self.journal.parent / "skip-codes.json"))
+        error = "REPLACE_CN_SKIP_CODES_FILE must contain a JSON array of strings"
+        try:
+            codes = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            codes = []
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise cloud.Refused(error) from None
+        require(isinstance(codes, list) and all(isinstance(value, str) for value in codes), error)
+        normalized = normalize_skip_code(code)
+        if normalized and any(normalize_skip_code(value) == normalized for value in codes):
+            rc.log(f"skip {normalized}: on skip list")
+            return False
+        return super().start(code, folder, magnet, scanned_original, companions=companions)
 
     def admit_request(self, jobs):
         today = datetime.now().date()
-        return sum(local_day(job["created_at"]) == today for job in jobs.values()) < self.limit
+        return sum(job["phase"] != "stalled" and local_day(job["created_at"]) == today
+                   for job in jobs.values()) < self.limit
 
     def describe_request(self, job, magnet):
         verify_daily_path(job["path"], job["code"], job["folder"])
@@ -105,8 +128,17 @@ class DailyFetch(HandoffPublisher, cloud.CloudReplacements):
             # Imported work retains its old reservation. The old journal did
             # not record the magnet digest or use the daily installer protocol.
             return
-        if job["phase"] == "awaiting_receipt" and self.stage_receipt(jobs, job):
-            self.finish_stage(jobs, job)
+        if job["phase"] == "awaiting_receipt":
+            staged = self.stage_receipt(jobs, job)
+            if staged:
+                self.finish_stage(jobs, job)
+            elif staged is None:
+                now = datetime.now(timezone.utc)
+                created = datetime.fromisoformat(job["created_at"])
+                if (now - created).total_seconds() > self.stall_hours * 3600:
+                    job.update(phase="stalled", stalled_at=now.isoformat())
+                    self.save(jobs)
+                    rc.log(f"stalled {job['code']} {job['request_id']}")
         if job["phase"] == "staged":
             completed = read_completion(self.done / (job["request_id"] + ".json"), job)
             if completed is None:

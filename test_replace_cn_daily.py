@@ -1,7 +1,7 @@
 """Offline end-to-end daily replacement with real local media and a fixture provider."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace as replace_fields
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
@@ -72,6 +72,8 @@ class DailyReplacement(unittest.TestCase):
         self.addCleanup(self.settings.close)
         self.settings_fixture = self.settings.enter_context(fixture_settings(self.root))
         self.settings.enter_context(patch.dict(os.environ, {"REPLACE_CN_GUARD": str(self.guard)}))
+        os.environ.pop("REPLACE_CN_SKIP_CODES_FILE", None)
+        os.environ.pop("REPLACE_CN_STALL_HOURS", None)
         self.settings.enter_context(patch.object(main_video, "MAIN_VIDEO_MIN_SIZE", 100))
         real_lstat = Path.lstat
 
@@ -189,6 +191,113 @@ class DailyReplacement(unittest.TestCase):
         self.assertEqual(set(self.fetcher.records()), {CODE})
         self.assertEqual(len((self.service.root / "submissions").read_text().splitlines()), 1)
         self.assertEqual(json.loads((self.state / "discovery.json").read_text())["day"], datetime.now().date().isoformat())
+
+    def test_skip_codes_reload_before_journal_and_guard(self):
+        path = self.state / "skip-codes.json"
+        with patch.object(self.fetcher, "records") as records, patch.object(self.fetcher, "guard") as guard, \
+                patch.object(self.service, "submit") as submit, patch.object(rc, "log") as log:
+            for value in (" demo - 036 ", "demo-036UC", "demo-036-c", "demo-036v"):
+                with self.subTest(value=value):
+                    path.write_text(json.dumps([value]))
+                    self.assertFalse(self.fetcher.start(CODE, CODE, MAGNET, None))
+                    log.assert_called_with(f"skip {CODE}: on skip list")
+            records.assert_not_called()
+            guard.assert_not_called()
+            submit.assert_not_called()
+        self.assertEqual(log.call_count, 4)
+        self.assertFalse(self.fetcher.journal.exists())
+        self.assertEqual(list(self.work.iterdir()), [])
+        path.write_text("[]")
+        self.assertEqual(self.fetch_tick(), 0)
+        self.assertIn(CODE, self.fetcher.records())
+
+    def test_skip_codes_custom_path_counts_as_scan_skip(self):
+        path = self.state / "selected.json"
+        path.write_text(json.dumps([CODE]))
+        with patch.dict(os.environ, {"REPLACE_CN_SKIP_CODES_FILE": str(path)}):
+            self.assertEqual(self.fetch_tick(), 0)
+        self.assertIn("skip=1", rc.log_write.call_args.args[1])
+        self.assertIn("fail=0", rc.log_write.call_args.args[1])
+        self.assertEqual(self.fetcher.records(), {})
+        self.assertFalse((self.service.root / "submissions").exists())
+
+    def test_missing_skip_codes_allows_submission(self):
+        self.assertFalse((self.state / "skip-codes.json").exists())
+        self.assertEqual(self.fetch_tick(), 0)
+        self.assertEqual(set(self.fetcher.records()), {CODE})
+        self.assertEqual(len((self.service.root / "submissions").read_text().splitlines()), 1)
+
+    def test_invalid_skip_codes_refuse_submission(self):
+        path = self.state / "skip-codes.json"
+        for content in (b"{", b"{}", b'"DEMO-036"', b'["DEMO-036", 36]', b"\xff"):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                with self.assertRaisesRegex(cloud.Refused, "REPLACE_CN_SKIP_CODES_FILE"):
+                    self.fetcher.start(CODE, CODE, MAGNET, None)
+        self.assertFalse((self.service.root / "submissions").exists())
+        self.assertFalse(self.fetcher.journal.exists())
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_missing_receipt_at_or_before_stall_deadline(self):
+        self.assertEqual(self.fetch_tick(), 0)
+        jobs = self.fetcher.records()
+        job = jobs[CODE]
+        created = datetime.fromisoformat(job["created_at"])
+        with patch.object(self.service, "status", return_value=None), \
+                patch.object(scheduler, "datetime", wraps=datetime) as clock:
+            for age in (timedelta(hours=5), timedelta(hours=6)):
+                with self.subTest(age=age):
+                    clock.now.return_value = created + age
+                    self.assertEqual(self.fetcher.reconcile(rc.log), 0)
+                    self.assertEqual(self.fetcher.records()[CODE], job)
+
+    def test_running_receipt_does_not_stall(self):
+        self.assertEqual(self.fetch_tick(), 0)
+        jobs = self.fetcher.records()
+        jobs[CODE]["created_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        self.fetcher.save(jobs)
+        self.assertEqual(self.fetcher.reconcile(rc.log), 0)
+        job = self.fetcher.records()[CODE]
+        self.assertEqual(job["phase"], "awaiting_receipt")
+        self.assertEqual(job["task_id"], "new-task-" + job["request_id"])
+        self.assertNotIn("stalled_at", job)
+
+    def test_stall_releases_same_day_limit_without_resubmitting_code(self):
+        with patch.dict(os.environ, {"REPLACE_CN_STALL_HOURS": "1"}):
+            self.fetcher = self.new_fetcher()
+        self.assertEqual(self.fetch_tick(), 0)
+        jobs = self.fetcher.records()
+        first = jobs[CODE]
+        now = datetime(2026, 11, 28, 15).astimezone()
+        first["created_at"] = (now - timedelta(hours=2)).isoformat()
+        self.fetcher.save(jobs)
+        second = "DEMO-037"
+        target = self.add_original(second)
+        scanned = (str(target), cloud.signature(target))
+        magnet = MAGNET.replace(HASH.upper(), "BD" * 20)
+
+        with patch.object(scheduler, "datetime", wraps=datetime) as clock, \
+                patch.object(self.service, "status", return_value=None) as status, patch.object(rc, "log") as log:
+            clock.now.side_effect = lambda tz=None: now.astimezone(tz) if tz else now.replace(tzinfo=None)
+            self.assertFalse(self.fetcher.start(second, second, magnet, scanned))
+            self.assertEqual(self.fetcher.reconcile(rc.log), 0)
+            self.assertEqual(self.fetcher.reconcile(rc.log), 0)
+            status.assert_called_once_with(first["request_id"], HASH)
+            log.assert_called_once_with(f"stalled {CODE} {first['request_id']}")
+            self.assertFalse(self.fetcher.start(CODE, CODE, MAGNET, None))
+            self.assertTrue(self.fetcher.start(second, second, magnet, scanned))
+
+        jobs = self.fetcher.records()
+        self.assertEqual(jobs[CODE], dict(first, phase="stalled", stalled_at=now.astimezone(timezone.utc).isoformat()))
+        self.assertEqual(jobs[second]["phase"], "awaiting_receipt")
+        self.assertEqual([json.loads(line)[0] for line in (self.service.root / "submissions").read_text().splitlines()],
+                         [first["request_id"], jobs[second]["request_id"]])
+
+    def test_stall_hours_must_be_positive_integer(self):
+        for value in ("", "0", "-1", "1.5"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REPLACE_CN_STALL_HOURS": value}):
+                with self.assertRaisesRegex(cloud.Refused, "REPLACE_CN_STALL_HOURS must be a positive integer"):
+                    self.new_fetcher()
 
     def test_daily_backfill_uses_post_date_cutoff(self):
         entries = [dict(id=CODE, forumUrl="fixture/older")]

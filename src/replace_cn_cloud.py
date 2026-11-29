@@ -472,9 +472,10 @@ class CloudReplacements:
             self.prepare_install(jobs, job)
 
     def stage_receipt(self, jobs, job):
+        """Return None for no receipt, False while running, or True after staging."""
         receipt = self.provider.status(job["request_id"], job["info_hash"])
         if receipt is None:
-            return
+            return None
         require(receipt.request_id == job["request_id"] and receipt.info_hash == job["info_hash"]
                 and receipt.task_id and receipt.task_id == job.get("task_id", receipt.task_id),
                 "receipt belongs to another task")
@@ -486,7 +487,7 @@ class CloudReplacements:
             self.save(jobs)
             raise Refused("remote task failed")
         if receipt.state == "running":
-            return
+            return False
         require(receipt.state == "complete", "unconfirmed completion")
         item = select_file(receipt, job["code"], self.is_promo)
         require(item.sha256 != job["old_sha256"], "remote file matches original")
