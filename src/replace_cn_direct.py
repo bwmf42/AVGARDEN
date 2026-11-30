@@ -1,13 +1,66 @@
 """Daily A/GARDEN 115 replacement using the existing exchange transaction."""
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
+from pathlib import Path
+import tempfile
 
-from src.replace_cn_cloud import CloudReplacements
-from src.replace_cn_handoff import local_day
+from src.replace_cn_cloud import CloudReplacements, access_identity, require, signature, sync_dir
+from src.replace_cn_handoff import local_day, read_regular
 
 
 WORKFLOW = "direct-115-v1"
+MARKER = ".av_garden_chinese"
+PROVENANCE = ".av_garden_media.json"
+SIDECARS = (MARKER, PROVENANCE)
+
+
+def snapshot_sidecar(path):
+    try:
+        before = signature(path)
+    except FileNotFoundError:
+        return None
+    access = access_identity(path)
+    data = read_regular(path, 1024 * 1024)
+    require(signature(path) == before and access_identity(path) == access, "replacement sidecar changed")
+    return {"data": data.hex(), "access": access, "mtime_ns": before[3]}
+
+
+def belongs_to_job(name, snapshot, job):
+    if snapshot is None:
+        return False
+    try:
+        record = json.loads(bytes.fromhex(snapshot["data"]))
+    except (UnicodeError, ValueError):
+        return False
+    if name == MARKER:
+        return record == {"request_id": job["request_id"]}
+    main = record.get("chineseMain") if isinstance(record, dict) else None
+    return isinstance(main, dict) and (
+        main.get("cloudTaskId"), main.get("cloudFileId"), main.get("torrentHash"), main.get("path")
+    ) == (job["task_id"], job["file"]["file_id"], job["info_hash"], Path(job["path"]).name)
+
+
+def restore_sidecar(path, original):
+    if original is None:
+        path.unlink()
+        return
+    uid, gid, mode = original["access"]
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rollback-", delete=False) as output:
+        pending = Path(output.name)
+        try:
+            output.write(bytes.fromhex(original["data"]))
+            output.flush()
+            info = os.fstat(output.fileno())
+            if (info.st_uid, info.st_gid) != (uid, gid):
+                os.fchown(output.fileno(), uid, gid)
+            os.fchmod(output.fileno(), mode)
+            os.utime(output.fileno(), ns=(info.st_atime_ns, original["mtime_ns"]))
+            os.fsync(output.fileno())
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 class DirectReplacements(CloudReplacements):
@@ -28,6 +81,13 @@ class DirectReplacements(CloudReplacements):
 
     def describe_request(self, job, magnet):
         job["workflow"] = WORKFLOW
+
+    def prepare_install(self, jobs, job):
+        folder = self.destination(job).parent
+        # Save the exact prior bytes before either sidecar can be overwritten.
+        job["sidecars_before"] = {name: snapshot_sidecar(folder / name) for name in SIDECARS}
+        self.save(jobs)
+        super().prepare_install(jobs, job)
 
     def advance(self, jobs, job):
         if job.get("workflow") != WORKFLOW:
@@ -50,9 +110,38 @@ class DirectReplacements(CloudReplacements):
                 job.update(phase="stalled", stalled_at=now.isoformat())
                 self.save(jobs)
 
+    def rollback_sidecars(self, folder, job):
+        saved = job.get("sidecars_before")
+        changes = {}
+        for name in SIDECARS:
+            path = folder / name
+            current = snapshot_sidecar(path)
+            owned = belongs_to_job(name, current, job)
+            if saved is None:
+                # Earlier journals can identify their own files, but have no prior bytes.
+                if owned:
+                    changes[path] = None
+            elif current != saved[name]:
+                require(current is None or owned, "replacement sidecar changed")
+                changes[path] = saved[name]
+        return changes
+
+    def exchange(self, jobs, job):
+        if job["phase"] == "rolling_back":
+            self.rollback_sidecars(self.destination(job).parent, job)
+        super().exchange(jobs, job)
+
     def exchange_finished(self, jobs, job, restore):
-        if not restore:
-            path = self.destination(job)
-            with self.preserve_folder(path.parent):
+        path = self.destination(job)
+        with self.preserve_folder(path.parent):
+            if restore:
+                for sidecar, original in self.rollback_sidecars(path.parent, job).items():
+                    restore_sidecar(sidecar, original)
+                sync_dir(path.parent)
+            else:
                 self.mark_installed(path, job)
         return super().exchange_finished(jobs, job, restore)
+
+    def rollback(self, request_id):
+        super().rollback(request_id)
+        return "rolled_back"

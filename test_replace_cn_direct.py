@@ -15,6 +15,7 @@ import replace_chinese as rc
 from src import p115_offline
 from src.replace_cn_cloud import Refused, signature
 from src.replace_cn_clouddrive import Direct115Provider, Entry, Fields, grpc_frames, text_field, varint
+from src import replace_cn_direct as direct
 from src.weekly import chinese_forum
 
 
@@ -129,6 +130,68 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual(self.sidecar.read_bytes(), b"old sidecar")
         self.assertTrue((self.original.parent / ".av_garden_chinese").is_file())
         self.assertFalse(rc.direct_115_jobs().admit_request(jobs))
+        transaction = rc.direct_115_jobs()
+        self.assertEqual(transaction.rollback(active["request_id"]), "rolled_back")
+        self.assertEqual(transaction.rollback(active["request_id"]), "rolled_back")
+        self.assertEqual(self.original.read_bytes(), b"old version")
+        self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
+        self.assertEqual(self.sidecar.read_bytes(), b"old sidecar")
+        for name in direct.SIDECARS:
+            self.assertFalse((self.original.parent / name).exists())
+
+    def install_fixture(self):
+        jobs = rc.direct_115_jobs()
+        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.client.receipt(2)
+        self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        return jobs, jobs.records()[CODE]["request_id"]
+
+    def test_restores_prior_sidecars_after_interrupted_rollback(self):
+        folder = self.original.parent
+        for name in direct.SIDECARS:
+            path = folder / name
+            path.write_bytes(("original " + name + "\n").encode())
+            path.chmod(0o640)
+            os.utime(path, ns=(1700000000000000000, 1700000000000000000))
+        original = {name: direct.snapshot_sidecar(folder / name) for name in direct.SIDECARS}
+        jobs, key = self.install_fixture()
+        restore = direct.restore_sidecar
+
+        def interrupt(path, saved):
+            if path.name == direct.PROVENANCE:
+                raise OSError("interrupted sidecar restore")
+            restore(path, saved)
+
+        with patch.object(direct, "restore_sidecar", side_effect=interrupt), self.assertRaises(OSError):
+            jobs.rollback(key)
+        self.assertEqual(jobs.records()[CODE]["phase"], "rolling_back")
+        self.assertEqual(self.original.read_bytes(), b"old version")
+        self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        with patch("src.replace_cn_cloud.digest", side_effect=AssertionError("must not reread direct media")), \
+                patch.object(direct, "restore_sidecar", side_effect=AssertionError("must not rewrite sidecars")):
+            self.assertEqual(jobs.rollback(key), "rolled_back")
+        self.assertEqual({name: direct.snapshot_sidecar(folder / name) for name in direct.SIDECARS}, original)
+
+    def test_rollback_refuses_changed_sidecar_before_touching_video(self):
+        jobs, key = self.install_fixture()
+        marker = self.original.parent / direct.MARKER
+        marker.write_bytes(b'{"request_id":"different"}')
+        with self.assertRaisesRegex(Refused, "replacement sidecar changed"):
+            jobs.rollback(key)
+        self.assertEqual(self.original.read_bytes(), CONTENT)
+        self.assertEqual(marker.read_bytes(), b'{"request_id":"different"}')
+
+    def test_legacy_rollback_removes_only_sidecars_owned_by_job(self):
+        jobs, key = self.install_fixture()
+        records = jobs.records()
+        records[CODE].pop("sidecars_before")
+        jobs.save(records)
+        provenance = self.original.parent / direct.PROVENANCE
+        provenance.write_bytes(b'{"unrelated":true}')
+        self.assertEqual(jobs.rollback(key), "rolled_back")
+        self.assertEqual(provenance.read_bytes(), b'{"unrelated":true}')
+        self.assertFalse((self.original.parent / direct.MARKER).exists())
 
     def test_wrong_hash_and_changed_bytes_never_exchange(self):
         jobs = rc.direct_115_jobs()

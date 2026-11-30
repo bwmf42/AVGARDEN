@@ -656,7 +656,8 @@ class CloudReplacements:
             job = matches[0]
             if job["phase"] == "rolled_back":
                 path = self.destination(job)
-                require(signature(path) == job.get("local_restore", job["backup"]) and digest(path) == job["old_sha256"],
+                require(signature(path) == job.get("local_restore", job["backup"])
+                        and self.matches_media_digest(path, job["old_sha256"]),
                         "restored original changed")
                 return
             if job["phase"] == "installing":
