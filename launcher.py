@@ -308,16 +308,35 @@ def merge_watcher():
         log("Merge watcher disabled (MERGE_ENABLE=0)")
         return
 
+    direct = os.environ.get("REPLACE_CN_DIRECT_115") == "1"
+    next_poll = 0.0
+
+    def poll():
+        nonlocal next_poll
+        now = time.monotonic()
+        if not direct or now < next_poll:
+            return
+        next_poll = now + 300
+        try:
+            importlib.import_module("replace_chinese").poll_direct_115()
+        except Exception as exc:
+            log(f"Direct 115 reconciliation deferred ({type(exc).__name__})")
+
+    def wait(seconds):
+        slept = 0.0
+        while running and slept < seconds:
+            poll()
+            chunk = min(60.0, seconds - slept)
+            time.sleep(chunk)
+            slept += chunk
+
     while running:
+        poll()
         now = datetime.now()
         target = next_merge_target(now)
         delay = max(0.0, (target - now).total_seconds())
         log(f"Chinese merge: next run at {target.strftime('%Y-%m-%d %H:%M')} ({delay/60:.0f} min)")
-        slept = 0.0
-        while running and slept < delay:
-            chunk = min(60.0, delay - slept)
-            time.sleep(chunk)
-            slept += chunk
+        wait(delay)
         if not running:
             break
 
@@ -338,7 +357,10 @@ def merge_watcher():
             log(f"Merge watcher error: {e}")
             log_write("ReplaceCN", f"每日中文替换扫描失败: {e}")
             # 失败不 mark，当天窗口内可再排一次
-            time.sleep(3600)
+            if direct:
+                wait(3600)
+            else:
+                time.sleep(3600)
 
 
 def run_titlezh_retry(reason=""):

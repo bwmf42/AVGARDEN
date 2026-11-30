@@ -498,7 +498,8 @@ class CloudReplacements:
             return False
         require(receipt.state == "complete", "unconfirmed completion")
         item = select_file(receipt, job["code"], self.is_promo)
-        require(item.sha256 != job["old_sha256"], "remote file matches original")
+        old_sha256 = job["old_sha256"]
+        require(not old_sha256 or item.sha256 != old_sha256, "remote file matches original")
         identity = asdict(item)
         if not item.sha1:
             identity.pop("sha1")  # existing SHA-256-only job journals
@@ -518,7 +519,7 @@ class CloudReplacements:
         stage = work / "incoming.mp4"
         with self.provider.open_file(receipt, item) as stream:
             new_hash = receive(stream, stage, item.size, item.sha256, item.sha1)
-        require(new_hash != job["old_sha256"], "remote file matches original")
+        require(not old_sha256 or new_hash != old_sha256, "remote file matches original")
         job["received_sha256"] = new_hash
         if self.verify_media_contents:
             require(self.validate(str(stage)), "local main video validation failed")

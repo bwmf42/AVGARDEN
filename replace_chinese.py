@@ -1357,6 +1357,9 @@ def dedicated_owner():
 
 
 def main(*, daily=False):
+    if direct_115_enabled():
+        jobs = direct_115_jobs()
+        return _scan(daily=True, cloud=jobs, daily_pages=3, reconcile_cloud=False) if daily else 0
     if dedicated_owner():
         if daily:
             merge_completed_chinese(sweep=False)  # finish only existing qB work
@@ -1364,7 +1367,51 @@ def main(*, daily=False):
     return _scan(daily=daily)
 
 
-def _scan(*, daily=False, cloud=None, daily_backfill_since=""):
+def direct_115_enabled():
+    return os.environ.get("REPLACE_CN_DIRECT_115") == "1"
+
+
+def direct_115_jobs():
+    import stat
+    from pathlib import Path
+    from src.replace_cn_cloud import require
+    from src.replace_cn_clouddrive import CloudDriveClient, Direct115Provider
+    from src.replace_cn_direct import DirectReplacements
+    from src.replace_cn_handoff import publish_json
+
+    def guard(code, folder):
+        require(not dedicated_owner(), "standalone replacement owner still active")
+        cloud_target_idle(code, folder, strict=True)
+
+    def mark(path, job):
+        item = job["file"]
+        write_media_provenance(path.parent, job["code"], job["info_hash"],
+                               {"name": item["path"], "file_id": item["file_id"], "task_id": job["task_id"]}, path)
+        publish_json(path.parent / ".av_garden_chinese", {"request_id": job["request_id"]}, 0o644)
+
+    require(not dedicated_owner(), "standalone replacement owner still active")
+    workspace = Path(os.environ.get("REPLACE_CN_DIRECT_WORKSPACE", ""))
+    require(workspace.is_absolute() and workspace.resolve() == workspace and workspace.is_dir(),
+            "configure a private direct 115 workspace")
+    info = workspace.stat()
+    require(info.st_uid == os.geteuid() and not stat.S_IMODE(info.st_mode) & 0o077,
+            "direct 115 workspace must be private")
+    token_file = Path(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE", ""))
+    require(token_file.is_absolute() and token_file.is_file(), "CloudDrive2 credential file is required")
+    client = CloudDriveClient(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_URL", ""),
+                              token_file.read_text(encoding="ascii").strip())
+    provider = Direct115Provider(client, os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER", ""), workspace)
+    journal = Path(PENDING_FILE).with_name("chinese_115_jobs.json")
+    return DirectReplacements(SAVE_PATH, journal, guard, validate_video_file, is_promo=is_promo_video,
+                              workspace=workspace, provider=provider, mark_installed=mark)
+
+
+def poll_direct_115():
+    if direct_115_enabled():
+        direct_115_jobs().reconcile(log)
+
+
+def _scan(*, daily=False, cloud=None, daily_backfill_since="", daily_pages=None, reconcile_cloud=True):
     """Return nonzero on an incomplete scan so the daily watcher can retry."""
     backfill = bool(daily_backfill_since) if daily else BACKFILL
     dry_run = DRY_RUN and not daily
@@ -1382,7 +1429,8 @@ def _scan(*, daily=False, cloud=None, daily_backfill_since=""):
     stats = dict(list=0, hits=0, added=0, skip=0, weekly_updated=0, no_magnet=0, fail=0)
     result = 1
     try:
-        result = _run_replacement(backfill, dry_run, since if backfill else "", stats, cloud)
+        result = _run_replacement(backfill, dry_run, since if backfill else "", stats, cloud,
+                                  daily_pages=daily_pages, reconcile_cloud=reconcile_cloud)
         return result
     except Exception:
         stats["fail"] += 1
@@ -1434,7 +1482,7 @@ def _add_qb_replacement(avid, target_dirname, magnet):
     return False
 
 
-def _run_replacement(backfill, dry_run, since, stats, cloud=None):
+def _run_replacement(backfill, dry_run, since, stats, cloud=None, *, daily_pages=None, reconcile_cloud=True):
     from src.replace_cn_cloud import Refused
     from src.weekly import chinese_forum  # lazy: merge/sweep 不依赖论坛模块
 
@@ -1447,7 +1495,7 @@ def _run_replacement(backfill, dry_run, since, stats, cloud=None):
     if not dry_run and cloud is None:
         merge_completed_chinese()
 
-    cloud_failures = cloud.reconcile(log) if cloud is not None and not dry_run else 0
+    cloud_failures = cloud.reconcile(log) if cloud is not None and not dry_run and reconcile_cloud else 0
     stats["fail"] += cloud_failures
     # An absent adapter may not convert an outstanding or rolled-back 115 job into a qB add.
     journal = cloud if cloud is not None else cloud_replacements()
@@ -1477,7 +1525,7 @@ def _run_replacement(backfill, dry_run, since, stats, cloud=None):
 
     # 2. 论坛列表
     stop_date = None
-    max_pages = DAILY_PAGES
+    max_pages = DAILY_PAGES if daily_pages is None else daily_pages
     if backfill:
         if not since and earliest is None:
             log("BACKFILL abort: no NFO premiered dates and no BACKFILL_SINCE")
@@ -1609,7 +1657,12 @@ def cli(argv=None):
     if args.rollback_115:
         if dedicated_owner():
             raise ValueError("use the dedicated job for rollback")
-        cloud_replacements().rollback(args.rollback_115)
+        from src.replace_cn_direct import WORKFLOW
+        jobs = cloud_replacements()
+        if any(row.get("workflow") == WORKFLOW and row["request_id"] == args.rollback_115
+               for row in jobs.records().values()):
+            raise ValueError("direct 115 original backups require separately authorized restoration")
+        jobs.rollback(args.rollback_115)
         return 0
     return main()
 

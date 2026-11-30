@@ -446,6 +446,7 @@ def submit_magnet(
     *,
     cookies: Optional[str] = None,
     save_path: Optional[str] = None,
+    expected_dir_id: Optional[int] = None,
 ) -> Tuple[bool, str, dict]:
     """Submit one magnet to 115 云下载.
 
@@ -461,6 +462,11 @@ def submit_magnet(
         return False, "未配置 115 Cookie", {}
 
     save_path = (save_path or cfg.get("save_path") or "/艾薇").strip() or "/艾薇"
+
+    # A replacement has already reserved this exact folder. An ambiguous
+    # response is reconciled by the caller, never retried on another endpoint.
+    if expected_dir_id is not None:
+        return _raw_add_task_url(cookies, magnet, save_path, expected_dir_id=expected_dir_id)
 
     # ----- 1) raw HTTP（稳定，避免 p115client generator 问题）-----
     try:
@@ -543,11 +549,15 @@ def _coerce_dict(resp: Any) -> dict:
     return {}
 
 
-def _raw_add_task_url(cookies: str, magnet: str, save_path: str) -> Tuple[bool, str, dict]:
+def _raw_add_task_url(
+    cookies: str, magnet: str, save_path: str, *, expected_dir_id: Optional[int] = None,
+) -> Tuple[bool, str, dict]:
     """Cookie 直连 115 云下载 add_task_url。"""
     cid, err = resolve_dir_id_raw(cookies, save_path)
     if cid is None:
         return False, err or f"目录无效: {save_path}", {}
+    if expected_dir_id is not None and cid != expected_dir_id:
+        return False, "115 目录 ID 不匹配", {}
 
     sign, ts, sign_err = fetch_cloud_sign(cookies)
     form_fields = {
@@ -565,6 +575,8 @@ def _raw_add_task_url(cookies: str, magnet: str, save_path: str) -> Tuple[bool, 
         "https://clouddownload.115.com/lixianssp/?ac=add_task_url",
         "https://115.com/?ct=lixian&ac=add_task_url",
     )
+    if expected_dir_id is not None:
+        endpoints = endpoints[:1]
     last_body: dict = {}
     last_err = sign_err or ""
     for post_url in endpoints:

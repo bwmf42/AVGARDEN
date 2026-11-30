@@ -616,9 +616,10 @@ class DailyReplacement(unittest.TestCase):
         self.assertEqual(cloud.signature(self.target), self.old_signature)
         self.assertEqual(list(self.done.iterdir()), [])
 
-    def test_daily_completes_without_probing_decoding_or_rereading_media(self):
+    def test_daily_completes_sha1_receipt_without_probing_decoding_or_rereading_media(self):
         unexpected = AssertionError("unexpected media probe, decode or integrity pass")
-        item = self.service.item()
+        sha1 = hashlib.sha1((self.service.root / "new-file").read_bytes()).hexdigest()
+        item = replace_fields(self.service.item(), sha256="", sha1=sha1)
         with patch.object(self.service, "item", return_value=item), \
                 patch.object(cloud, "digest", side_effect=unexpected), \
                 patch.object(cloud, "digest_stream", side_effect=unexpected), \

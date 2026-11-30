@@ -1,5 +1,20 @@
 # 库内中文换版作业
 
+## A/GARDEN 直连 115
+
+`REPLACE_CN_DIRECT_115=1` 才会启用，沿用 Worker 的每日中文扫描时段，固定扫 forum-103 前三页。现有 watcher 每五分钟核对已提交任务，单次只处理一笔，每天最多提交和换版一部。已有未确定请求时不提交第二部。请求满六小时且仍查不到回执时标记为卡住，保留番号，避免重投。常规 qB 路径和旧版独立作业按原配置运行。直连模式与 `replace-cn.owner` 独立作业标记互斥。
+
+启用前需单独批准配置和切换，核对旧在途请求并明确处置。新流程沿用现有 115 提交配置，以及状态目录中的 `chinese_115_jobs.json`。旧记录仍保留番号占用，直连模式只推进自身创建的记录。提供以下 Worker 参数。
+
+| 参数 | 用途 |
+|---|---|
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_URL` | CloudDrive2 HTTP(S) 地址和端口 |
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE` | Worker 可读的单行令牌文件，限专用目录的列目录、读文件、新建子目录、查询离线任务权限 |
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER` | CloudDrive2 上已存在的专用 115 目录，如 `/115open/中文换版`。115 提交配置必须指向相同账户 |
+| `REPLACE_CN_DIRECT_WORKSPACE` | Worker 私有的库外工作目录，归 Worker 用户所有，模式 `0700` |
+
+每笔提交在专用目录中新建独立子目录，核对 CloudDrive2 和 115 的目录 ID 后提交一次确切磁链。收到完成回执后，核对任务、目录、正片番号、字节数和 SHA-1。现有换版事务保留原片路径及时间，在库外保留旧片备份，写中文标记和来源记录。同号多目录候选留待处理，直连作业无旧片或 115 云端文件清理操作。
+
 ## 每日自动换版
 
 启用 [Compose 覆盖模板](examples/replace-cn-job.compose.yaml) 的 `replace-cn` profile 后，两个服务每五分钟轮询。取件在当地时间 13:00 至 18:00 之间完成一次每日发现，通过 `CHINESE_FORUM_DAILY_PAGES=3` 扫描 98 堂中文板 forum-103 前三页。只提交库中已有唯一非中文正片的精确番号，下载交给现有 Peach 115 服务。`REPLACE_CN_DAILY_LIMIT` 由两服务共用，默认 1，分别限制每日新请求数和成功安装数。耗尽额度的候选计作跳过。`--once` 可单轮运行，现有常驻实例须先停止以释放独占锁。
