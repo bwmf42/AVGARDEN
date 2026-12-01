@@ -1,5 +1,13 @@
 # A/GARDEN 交接（当前）
 
+## 2026-12-02 事项 61 阶段 1：直连换版防护补齐与上线准备
+
+- 工作树 `squid`（分支 `bwmf42/auto-replace-chinese-after`）。已完成两笔本地提交（未推送、未部署，直连默认关闭）：
+  1. `deploy.sh` 保护补丁（保留 NAS 现役 `docker-compose.yml` 与 `avgarden-rollback/` 标签旧镜像）。
+  2. 直连换版防护补齐与文档（T4–T7）：跨挂载换版复制（`swap_reader`）按 24 MiB/s 限速并每约 15 秒探测 Server，不健康时清理未提交 `.part` 并保留暂存件与备份供下轮续做，回滚跨挂载复制限速 24 MiB/s 且不被健康探测阻塞；交换前（`verify_backup`）分块限速校验原片与备份 SHA-256 并落盘 `backup_sha256`，内容不一致拒绝换版并保持原片不动；写 `installed` 与旁车前（`verify_installed`）对安装路径限速回读核对 SHA-1/SHA-256，不符走现有 `rolling_back` 自动恢复原片。
+- 运维边界：生产直连工作区采用新建 `data2/.avgarden-direct115-live`（`data2/.avgarden-direct115-work` 保留作方案 A ADN-798/IPZZ-890 回滚金库），令牌目录 `/home/.avgarden-direct115-secret`，两者必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；回滚入口为 `--rollback-direct-115 "$REQUEST_ID"`；工作区备份与 115 专用目录先保留观察一周，后续由 Vigo 定清理策略。详见 [直连 115 运维说明](docs/replace-cn-job.md) 与 [运维规则](docs/operations.md)。
+- 已完成第 1 层全量校验、第 2 层 NAS 只读核对及库外隔离 zfuse 同结构验证，未对生产写入。旧登记收尾与门禁工具暂停，待最简版上线方案确定及 Opus medium 审核通过后，经授权再进入后续部署。
+
 ## 2026-12-01 事项 61 A/GARDEN 直连 115 换版
 
 - 工作树 `squid`。直连接线提交 `136f36d`，回滚修复提交 `e8d68af`，其后为 Opus 审改。`REPLACE_CN_DIRECT_115` 默认关闭，尚未部署或切换。开关、回滚命令与备份策略见 [直连 115 运维说明](docs/replace-cn-job.md)。

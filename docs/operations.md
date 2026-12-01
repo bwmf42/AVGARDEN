@@ -77,6 +77,13 @@
 - 回滚镜像使用 `avgarden-rollback/<服务>:<批次>` 标签，`deploy.sh` 会保留带该前缀的旧镜像。标签检查失败时也保留镜像。
 - 不使用 `docker image prune -a` 等宽泛清理命令，不删除当前镜像、其它项目镜像或仍被容器引用的共享镜像；清理后再次检查容器和接口。
 
+## 直连 115 运维红线
+
+- **工作区与令牌隔离**：直连工作区（生产启用路径 `/tmp/zfsv3/sata11/13049108160/data/data2/.avgarden-direct115-live`，`0:0`、`0700`）与 CloudDrive2 令牌目录（`/home/.avgarden-direct115-secret`，`0:0`、`0700`，令牌文件 `0400`）**必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外**。`owner-keeper` 每 10 分钟会将 `docker/AVGARDEN` 下非 `1000:1000` 文件改回 `1000:1000`，落在其范围内的工作区或令牌会触发 root Worker 权限检查失败关闭。方案 A 历史目录 `data2/.avgarden-direct115-work` 原封保留作为 ADN-798 / IPZZ-890 的回滚金库，不与直连工作区混放。
+- **Compose 保护**：`deploy.sh` 在影响预览与正式同步中均排除 NAS 现役根目录 `docker-compose.yml`，并保留 `avgarden-rollback/` 标签旧镜像；直连环境变量与挂载变更由运维人员按操作单单独维护。
+- **回滚命令**：需要恢复已换版影片时，先通过 `MERGE_ENABLE=0` 临时覆盖栅住直连调度，经 Vigo 批准后按精确请求号执行 `docker exec avgarden-worker /app/venv/bin/python3 /app/replace_chinese.py --rollback-direct-115 "$REQUEST_ID"`（期望输出 `rolled_back`）。方案 A 已完成的两部走独立窄挂载回滚通道（`two-titles-a-run.sh rollback ADN-798|IPZZ-890`）。
+- **备份与云目录保留策略**：直连旧片备份保存在 `<工作区>/<请求号>/original`，作业不自动删除备份或 115 专用目录。启用初期暂不清理工作区备份与 115 专用目录，先观察一周后再由 Vigo 决定清理策略；日常用 `df -h` / `du -sh` 关注卷空闲容量，禁止批量 `rm`。
+
 
 ## 库内中文替换回补
 

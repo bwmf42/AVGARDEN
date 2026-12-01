@@ -11,9 +11,9 @@
 | 参数 | 用途 |
 |---|---|
 | `REPLACE_CN_DIRECT_CLOUDDRIVE_URL` | CloudDrive2 HTTP(S) 地址和端口 |
-| `REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE` | Worker 可读的单行令牌文件，限专用目录的列目录、读文件、新建子目录、查询离线任务权限 |
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE` | Worker 可读的单行令牌文件（如 `/home/.avgarden-direct115-secret/token`，`0:0`、`0400`），必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；限专用目录的列目录、读文件、新建子目录、查询离线任务权限 |
 | `REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER` | CloudDrive2 上已存在的专用 115 目录，如 `/115open/中文换版`。115 提交配置必须指向相同账户 |
-| `REPLACE_CN_DIRECT_WORKSPACE` | Worker 私有的库外工作目录，归 Worker 用户所有，模式 `0700` |
+| `REPLACE_CN_DIRECT_WORKSPACE` | Worker 私有的库外工作目录，归 Worker 用户所有（`0:0`），模式 `0700`，必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；生产启用路径为 `data2/.avgarden-direct115-live`（`data2/.avgarden-direct115-work` 保留作方案 A 回滚金库） |
 | `REPLACE_CN_HEALTH_URL` | 直连 Worker 的 Server 健康地址，默认 `http://server:31471/api/version`。Server 使用其他容器服务名时填写 Worker 可达地址 |
 | `REPLACE_CN_HEALTH_TIMEOUT` | 单次探测超时秒数，必须为正整数，默认 10 秒 |
 
@@ -33,9 +33,13 @@
 
 命令使用库外备份，仍检查目标是否由 qB 或队列占用。直连开关可保持关闭，命令无需 CloudDrive2 凭据。成功或重复确认均输出 `rolled_back`。回滚按换版前登记恢复中文标记和来源记录。
 
-备份位于 `REPLACE_CN_DIRECT_WORKSPACE/<请求号>/original`，每成功换版一次占用一部原片的空间，保留到获准回滚或另行批准清理。直连作业不自动删除备份或云端文件。由 NAS 维护人用 `df -h "$REPLACE_CN_DIRECT_WORKSPACE"` 检查所在卷，并用 `du -sh "$REPLACE_CN_DIRECT_WORKSPACE"` 核算累计占用。启用前及启用后定期核对空间，为下一部暂存正片和旧片备份预留容量。跨挂载点还要为媒体卷上的交换副本预留空间。
+备份位于 `REPLACE_CN_DIRECT_WORKSPACE/<请求号>/original`（生产启用工作区为 `data2/.avgarden-direct115-live`；`data2/.avgarden-direct115-work` 保留作方案 A 回滚金库）。每成功换版一次占用一部原片的空间，直连作业不自动删除备份或 115 专用目录。启用初期暂不清理工作区备份与 115 专用目录，先观察一周后再由 Vigo 决定清理策略。由 NAS 维护人用 `df -h "$REPLACE_CN_DIRECT_WORKSPACE"` 检查所在卷，并用 `du -sh "$REPLACE_CN_DIRECT_WORKSPACE"` 核算累计占用。启用前及启用后定期核对空间，为下一部暂存正片和旧片备份预留容量；跨挂载点还要为媒体卷上的交换副本预留空间。Mac 部署脚本 `deploy.sh` 排除现役 `docker-compose.yml` 并保留 `avgarden-rollback/` 标签旧镜像，防止直连 Compose 配置被静默覆盖。
 
-复制旧片备份也按 24 MiB/s 限速，开始前及复制期间约每 15 秒复查 Server 健康。探测失败时清理备份半成品，保留已校验的 `incoming.mp4`。下轮从头复制备份时复用本地暂存件。
+复制旧片备份、换版前校验原片与备份 SHA-256、跨挂载换版复制及换版后回读校验均按 24 MiB/s 限速，开始前及读写期间约每 15 秒复查 Server 健康。
+- 备份阶段健康探测失败时清理备份半成品，保留已校验的 `incoming.mp4`，下轮从 `downloaded` 复用暂存件继续。
+- 正式交换前分块核对原片与备份的 SHA-256：内容不一致时拒绝换版并转为 `blocked`，保持原片不动；核对通过后将 `backup_sha256` 持久化进登记。
+- 跨挂载换版复制中途 Server 不健康时立即清理未提交的 `.part` 交换副本，保持原片、已核验备份和 `incoming.mp4` 完好，下轮从 `installing` 继续，无需重新下载或重复备份；回滚跨挂载复制同样按 24 MiB/s 限速且不因 Server 健康探测阻塞紧急恢复。
+- 交换完成、写入 `installed` 与旁车之前，对安装路径限速回读核对回执 SHA-1（及接收 SHA-256）：校验通过后记录 `installed_sha1`；内容不符时走现有 `rolling_back` 自动恢复原片并记录 `rollback_reason`；回读中途 Server 不健康时暂停并保持 `installing`，下轮重试回读而不误触发回滚。
 
 ## 每日自动换版
 

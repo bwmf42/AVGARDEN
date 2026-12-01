@@ -1,6 +1,7 @@
 """Daily A/GARDEN 115 replacement using the existing exchange transaction."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,9 @@ import stat
 import tempfile
 import time
 
-from src.replace_cn_cloud import CloudReplacements, Refused, access_identity, require, signature, sync_dir, sync_file
+from src.replace_cn_cloud import (
+    CloudReplacements, Refused, access_identity, require, signature, stat_signature, sync_dir, sync_file,
+)
 from src.replace_cn_handoff import local_day, read_regular
 
 
@@ -97,12 +100,80 @@ class DirectReplacements(CloudReplacements):
         job.update(phase="downloaded", staged=signature(stage))
         self.save(jobs)
 
-    def backup_reader(self, source):
+    def paced_reader(self, source, *, check_health=True):
         from src.replace_cn_clouddrive import PacedDownload
 
-        health = self.provider.health
-        health.check()
+        health = self.provider.health if check_health else None
+        if health is not None:
+            health.check()
         return PacedDownload(source, health, time.monotonic())
+
+    def paced_digests(self, path, algorithms, expected_signature, *, reason):
+        require(path.resolve(strict=True) == path, reason)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            require(stat_signature(os.fstat(handle.fileno())) == expected_signature, reason)
+            reader = self.paced_reader(handle)
+            digests = {name: hashlib.new(name) for name in algorithms}
+            for block in iter(lambda: reader.read(1024 * 1024), b""):
+                for digest in digests.values():
+                    digest.update(block)
+            require(stat_signature(os.fstat(handle.fileno())) == expected_signature
+                    and signature(path) == expected_signature, reason)
+        return {name: digest.hexdigest() for name, digest in digests.items()}
+
+    def backup_reader(self, source):
+        return self.paced_reader(source)
+
+    def swap_reader(self, source, *, restore=False):
+        return self.paced_reader(source, check_health=not restore)
+
+    def verify_backup(self, job, path, backup):
+        backup_info = backup.lstat()
+        backup_sig = stat_signature(backup_info)
+        require(backup_info.st_nlink == 1
+                and backup_sig[2] == job["original"][2]
+                and backup_sig[:2] != job["original"][:2]
+                and access_identity(backup) == job["access"],
+                "backup identity or access changed")
+        original_hash = self.paced_digests(
+            path, ("sha256",), job["original"], reason="original changed during backup verification"
+        )["sha256"]
+        backup_hash = self.paced_digests(
+            backup, ("sha256",), backup_sig, reason="backup changed during verification"
+        )["sha256"]
+        require(original_hash == backup_hash, "backup content differs from original")
+        require(signature(path) == job["original"]
+                and signature(backup) == backup_sig
+                and access_identity(backup) == job["access"],
+                "original or backup changed during verification")
+        job["backup_sha256"] = backup_hash
+
+    def verify_installed(self, jobs, job, path):
+        expected_sig = job.get("local_install", job["staged"])
+        expected_sha1 = job.get("file", {}).get("sha1", "")
+        expected_sha256 = job.get("received_sha256") or job.get("file", {}).get("sha256", "")
+        require(expected_sha1 or expected_sha256, "installed file checksum unavailable")
+        algorithms = tuple(name for name, value in (("sha1", expected_sha1), ("sha256", expected_sha256)) if value)
+        actual = self.paced_digests(
+            path, algorithms, expected_sig, reason="installed file identity changed during verification"
+        )
+        matched = ((not expected_sha1 or actual["sha1"] == expected_sha1)
+                   and (not expected_sha256 or actual["sha256"] == expected_sha256))
+        if not matched:
+            require(signature(path) == expected_sig, "installed file identity changed before rollback")
+            job["phase"] = "rolling_back"
+            job["rollback_reason"] = "installed file checksum mismatch"
+            self.save(jobs)
+            self.exchange(jobs, job)
+            raise Refused("installed file checksum mismatch")
+        if expected_sha1:
+            job["installed_sha1"] = actual["sha1"]
 
     def prepare_install(self, jobs, job):
         folder = self.destination(job).parent

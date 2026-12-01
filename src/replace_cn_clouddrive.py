@@ -63,7 +63,7 @@ class PacedDownload:
         self.stream, self.health, self.last_probe = stream, health, last_probe
 
     def read(self, count):
-        if time.monotonic() - self.last_probe >= HEALTH_INTERVAL:
+        if self.health is not None and time.monotonic() - self.last_probe >= HEALTH_INTERVAL:
             self.health.check()
             self.last_probe = time.monotonic()
         start = time.monotonic()

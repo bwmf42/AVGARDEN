@@ -539,6 +539,15 @@ class CloudReplacements:
     def backup_reader(self, source):
         return source
 
+    def swap_reader(self, source, *, restore=False):
+        return source
+
+    def verify_backup(self, job, path, backup):
+        pass
+
+    def verify_installed(self, jobs, job, path):
+        pass
+
     def prepare_install(self, jobs, job, *, expected_stage=None):
         path = self.destination(job)
         work = self.workspace_for(job)
@@ -557,6 +566,7 @@ class CloudReplacements:
         sync_file(backup)
         sync_file(stage)
         sync_dir(work)
+        self.verify_backup(job, path, backup)
         job.update(phase="installing", staged=staged, backup=signature(backup))
         self.save(jobs)
         self.exchange(jobs, job)
@@ -580,16 +590,30 @@ class CloudReplacements:
                     "local swap slot identity unclear")
             slot.unlink()  # interrupted copy in our reserved slot, never follow a link
         source_info = source.lstat()
-        fd = os.open(slot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as output, source.open("rb") as handle:
+        with source.open("rb") as handle:
             expected = stat_signature(source_info)
             require(stat_signature(os.fstat(handle.fileno())) == expected, "swap source changed")
-            copy_verified(handle, output, source_info.st_size, checksum if self.verify_media_contents else None)
-            require(stat_signature(os.fstat(handle.fileno())) == expected, "swap source changed")
-        preserve_access(source, slot)
-        os.utime(slot, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
-        sync_file(slot)
-        sync_dir(slot.parent)
+            reader = self.swap_reader(handle, restore=field == "local_restore")
+            fd = os.open(slot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    fd = -1
+                    copy_verified(reader, output, source_info.st_size,
+                                  checksum if self.verify_media_contents else None)
+                require(stat_signature(os.fstat(handle.fileno())) == expected, "swap source changed")
+                preserve_access(source, slot)
+                os.utime(slot, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                sync_file(slot)
+                sync_dir(slot.parent)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                slot.unlink(missing_ok=True)
+                try:
+                    sync_dir(slot.parent)
+                except OSError:
+                    pass
+                raise
         job[field] = signature(slot)
         self.save(jobs)
         return slot
@@ -657,6 +681,8 @@ class CloudReplacements:
         require(signature(path) == after and self.matches_media_digest(path, after_hash), "exchange not confirmed")
         check_access(path, work, job["access"])
         sync_dir(path.parent)
+        if not restore:
+            self.verify_installed(jobs, job, path)
         if not restore and field in job and (work / "incoming.mp4").exists():
             require(signature(work / "incoming.mp4") == private_identity, "private stage changed")
             (work / "incoming.mp4").unlink()

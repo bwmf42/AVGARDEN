@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import launcher
 import main_video
 import replace_chinese as rc
 from src import p115_offline
+from src import replace_cn_cloud as cloud
 from src.replace_cn_cloud import CloudFile, Receipt, Refused, receive, signature
 from src import replace_cn_clouddrive as clouddrive
 from src.replace_cn_clouddrive import Direct115Provider, Entry, Fields, grpc_frames, text_field, varint
@@ -251,9 +253,15 @@ class DirectWorkflowTest(unittest.TestCase):
             clock[0] += delay
 
         pause = clouddrive.ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
+        calls = [0]
+
+        def check_health():
+            calls[0] += 1
+            if calls[0] == 3:
+                raise pause
+
         with patch.object(self.client, "open_file", wraps=self.client.open_file) as opened, \
-                patch.object(clouddrive.DownloadHealth, "check",
-                             side_effect=[None, None, pause, None, None, None]) as probes, \
+                patch.object(clouddrive.DownloadHealth, "check", side_effect=check_health) as probes, \
                 patch.object(clouddrive, "HEALTH_INTERVAL", 0.2), \
                 patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024), \
                 patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
@@ -270,10 +278,295 @@ class DirectWorkflowTest(unittest.TestCase):
             self.assertIn("Server health probe failed", logs[-1])
             self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
             opened.assert_called_once()
-        self.assertEqual(jobs.records()[CODE]["phase"], "installed")
+        installed = jobs.records()[CODE]
+        self.assertEqual(installed["phase"], "installed")
+        self.assertEqual(installed["backup_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(installed["installed_sha1"], hashlib.sha1(CONTENT).hexdigest())
         self.assertEqual((work / "original").read_bytes(), original)
         self.assertEqual(self.original.read_bytes(), CONTENT)
         self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
+
+    def _cross_mount_replace(self):
+        real_replace = os.replace
+
+        def replace(src, dst, *args, **kwargs):
+            if Path(src).parent != Path(dst).parent:
+                raise OSError(errno.EXDEV, "synthetic cross-mount")
+            return real_replace(src, dst, *args, **kwargs)
+
+        return replace
+
+    def test_swap_copy_health_pause_cleans_slot_resumes_and_paces_rollback(self):
+        old_bytes = b"old version"
+        new_bytes = b"n" * (2 * 1024 * 1024)
+        jobs = rc.direct_115_jobs()
+        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        key = jobs.records()[CODE]["request_id"]
+        work = self.work / key
+        slot = self.original.with_name(f"._avgarden-{key}-local_install.part")
+        self.client.receipt(2, content=new_bytes)
+        clock = [0.0]
+        logs = []
+        stage = ["before_swap"]
+        swap_probes = [0]
+        pause = clouddrive.ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
+        real_backup_reader = direct.DirectReplacements.backup_reader
+        real_swap_reader = direct.DirectReplacements.swap_reader
+        backup_calls = [0]
+        swap_calls = []
+
+        def sleep(delay):
+            clock[0] += delay
+
+        def check_health():
+            if stage[0] == "in_swap":
+                swap_probes[0] += 1
+                if swap_probes[0] == 2:
+                    stage[0] = "recovered"
+                    raise pause
+
+        def track_backup(tx, source):
+            backup_calls[0] += 1
+            return real_backup_reader(tx, source)
+
+        def track_swap(tx, source, *, restore=False):
+            swap_calls.append(restore)
+            if not restore and stage[0] == "before_swap":
+                stage[0] = "in_swap"
+            return real_swap_reader(tx, source, restore=restore)
+
+        @contextmanager
+        def open_new(path, size):
+            yield io.BytesIO(new_bytes)
+
+        with patch.object(self.client, "open_file", side_effect=open_new) as opened, \
+                patch.object(cloud.os, "replace", side_effect=self._cross_mount_replace()), \
+                patch.object(direct.DirectReplacements, "backup_reader", track_backup), \
+                patch.object(direct.DirectReplacements, "swap_reader", track_swap), \
+                patch.object(clouddrive.DownloadHealth, "check", side_effect=check_health) as probes, \
+                patch.object(clouddrive, "HEALTH_INTERVAL", 0.2), \
+                patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024), \
+                patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(clouddrive.time, "sleep", side_effect=sleep):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+            self.assertEqual(swap_probes[0], 2)
+            self.assertEqual(swap_calls, [False])
+            self.assertEqual(backup_calls[0], 1)
+            self.assertFalse(slot.exists())
+            checkpoint = jobs.records()[CODE]
+            self.assertEqual(checkpoint["phase"], "installing")
+            self.assertEqual(checkpoint["backup_sha256"], hashlib.sha256(old_bytes).hexdigest())
+            self.assertEqual(self.original.read_bytes(), old_bytes)
+            self.assertTrue((work / "incoming.mp4").is_file())
+            self.assertTrue((work / "original").is_file())
+            self.assertIn("Server health probe failed", logs[-1])
+
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+            self.assertEqual(backup_calls[0], 1)
+            self.assertEqual(swap_calls, [False, False])
+            installed = jobs.records()[CODE]
+            self.assertEqual(installed["phase"], "installed")
+            self.assertEqual(installed["installed_sha1"], hashlib.sha1(new_bytes).hexdigest())
+            self.assertEqual(self.original.read_bytes(), new_bytes)
+            self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
+            self.assertFalse((work / "incoming.mp4").exists())
+            self.assertFalse(slot.exists())
+
+            # Rollback across mounts works without provider/credentials and stays paced without health probes.
+            probes_before_rollback = probes.call_count
+            clock_before_rollback = clock[0]
+            with patch.dict(os.environ, {"REPLACE_CN_DIRECT_115": "0", "REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE": ""}):
+                self.assertEqual(rc.direct_115_jobs(for_rollback=True).rollback(key), "rolled_back")
+            self.assertEqual(probes.call_count, probes_before_rollback)
+            self.assertEqual(swap_calls, [False, False, True])
+            self.assertGreater(clock[0], clock_before_rollback)
+            self.assertEqual(self.original.read_bytes(), old_bytes)
+            self.assertTrue((work / "original").is_file())
+
+    def test_corrupted_backup_same_length_refuses_exchange_and_keeps_original(self):
+        old_bytes = b"original media payload!" * 16
+        self.original.write_bytes(old_bytes)
+        self.old_time = self.original.stat().st_mtime_ns
+        jobs, key = self.start_fixture()
+        real_verify = direct.DirectReplacements.verify_backup
+
+        def silently_corrupt_backup(tx, job, path, backup):
+            st = backup.lstat()
+            with backup.open("r+b") as handle:
+                first = handle.read(1)
+                handle.seek(0)
+                handle.write(bytes([first[0] ^ 0xFF]))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.utime(backup, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return real_verify(tx, job, path, backup)
+
+        with patch.object(direct.DirectReplacements, "verify_backup", silently_corrupt_backup), \
+                patch.object(direct.DirectReplacements, "exchange",
+                             side_effect=AssertionError("exchange must not run after corrupt backup")):
+            self.assert_blocked_without_redownload("backup content differs from original")
+        record = jobs.records()[CODE]
+        self.assertNotIn("backup_sha256", record)
+        self.assertNotIn("installed_at", record)
+        self.assertEqual(self.original.read_bytes(), old_bytes)
+        self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
+        for name in direct.SIDECARS:
+            self.assertFalse((self.original.parent / name).exists())
+
+    def test_verify_backup_health_pause_retries_from_downloaded_without_redownload(self):
+        old_bytes = b"b" * (2 * 1024 * 1024)
+        self.original.write_bytes(old_bytes)
+        self.old_time = self.original.stat().st_mtime_ns
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        clock = [0.0]
+        logs = []
+        in_verify = [False]
+        verify_probes = [0]
+        pause = clouddrive.ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
+        real_verify = direct.DirectReplacements.verify_backup
+
+        def sleep(delay):
+            clock[0] += delay
+
+        def wrap_verify(tx, job, path, backup):
+            in_verify[0] = True
+            try:
+                return real_verify(tx, job, path, backup)
+            finally:
+                in_verify[0] = False
+
+        def check_health():
+            if in_verify[0]:
+                verify_probes[0] += 1
+                if verify_probes[0] == 2:
+                    raise pause
+
+        with patch.object(self.client, "open_file", wraps=self.client.open_file) as opened, \
+                patch.object(direct.DirectReplacements, "verify_backup", wrap_verify), \
+                patch.object(clouddrive.DownloadHealth, "check", side_effect=check_health), \
+                patch.object(clouddrive, "HEALTH_INTERVAL", 0.2), \
+                patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024), \
+                patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(clouddrive.time, "sleep", side_effect=sleep):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+            self.assertEqual(verify_probes[0], 2)
+            checkpoint = jobs.records()[CODE]
+            self.assertEqual(checkpoint["phase"], "downloaded")
+            self.assertNotIn("backup_sha256", checkpoint)
+            self.assertEqual(self.original.read_bytes(), old_bytes)
+            self.assertTrue((work / "incoming.mp4").is_file())
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+        installed = jobs.records()[CODE]
+        self.assertEqual(installed["phase"], "installed")
+        self.assertEqual(installed["backup_sha256"], hashlib.sha256(old_bytes).hexdigest())
+        self.assertEqual(self.original.read_bytes(), CONTENT)
+
+    def test_installed_sha1_mismatch_rolls_back_and_preserves_original(self):
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        logs = []
+        real_verify = direct.DirectReplacements.verify_installed
+
+        def corrupt_installed_same_sig(tx, rows, job, path):
+            st = path.lstat()
+            with path.open("r+b") as handle:
+                first = handle.read(1)
+                handle.seek(0)
+                handle.write(bytes([first[0] ^ 0xFF]))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return real_verify(tx, rows, job, path)
+
+        with patch.object(self.client, "open_file", wraps=self.client.open_file) as opened, \
+                patch.object(cloud.os, "replace", side_effect=self._cross_mount_replace()), \
+                patch.object(direct.DirectReplacements, "verify_installed", corrupt_installed_same_sig):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+        record = jobs.records()[CODE]
+        self.assertEqual(record["phase"], "rolled_back")
+        self.assertEqual(record["rollback_reason"], "installed file checksum mismatch")
+        self.assertIn("rolled_back_at", record)
+        self.assertNotIn("installed_at", record)
+        self.assertNotIn("installed_sha1", record)
+        self.assertIn("rolled_back: installed file checksum mismatch", logs[0])
+        self.assertEqual(self.original.read_bytes(), b"old version")
+        self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
+        self.assertTrue((work / "original").is_file())
+        self.assertTrue((work / "incoming.mp4").is_file())
+        for name in direct.SIDECARS:
+            self.assertFalse((self.original.parent / name).exists())
+        self.assertEqual(rc.direct_115_jobs(for_rollback=True).rollback(key), "rolled_back")
+
+    def test_verify_installed_health_pause_retries_without_rollback_or_redownload(self):
+        new_bytes = b"v" * (2 * 1024 * 1024)
+        jobs = rc.direct_115_jobs()
+        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        key = jobs.records()[CODE]["request_id"]
+        work = self.work / key
+        self.client.receipt(2, content=new_bytes)
+        clock = [0.0]
+        logs = []
+        in_verify = [False]
+        verify_probes = [0]
+        pause = clouddrive.ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
+        real_verify = direct.DirectReplacements.verify_installed
+        real_swap_reader = direct.DirectReplacements.swap_reader
+        swap_calls = [0]
+
+        def sleep(delay):
+            clock[0] += delay
+
+        def track_swap(tx, source, *, restore=False):
+            swap_calls[0] += 1
+            return real_swap_reader(tx, source, restore=restore)
+
+        def wrap_verify(tx, rows, job, path):
+            in_verify[0] = True
+            try:
+                return real_verify(tx, rows, job, path)
+            finally:
+                in_verify[0] = False
+
+        def check_health():
+            if in_verify[0]:
+                verify_probes[0] += 1
+                if verify_probes[0] == 2:
+                    raise pause
+
+        @contextmanager
+        def open_new(path, size):
+            yield io.BytesIO(new_bytes)
+
+        with patch.object(self.client, "open_file", side_effect=open_new) as opened, \
+                patch.object(cloud.os, "replace", side_effect=self._cross_mount_replace()), \
+                patch.object(direct.DirectReplacements, "swap_reader", track_swap), \
+                patch.object(direct.DirectReplacements, "verify_installed", wrap_verify), \
+                patch.object(clouddrive.DownloadHealth, "check", side_effect=check_health), \
+                patch.object(clouddrive, "HEALTH_INTERVAL", 0.2), \
+                patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024), \
+                patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(clouddrive.time, "sleep", side_effect=sleep):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+            self.assertEqual(verify_probes[0], 2)
+            self.assertEqual(jobs.records()[CODE]["phase"], "installing")
+            self.assertTrue((work / "incoming.mp4").is_file())
+            for name in direct.SIDECARS:
+                self.assertFalse((self.original.parent / name).exists())
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+            self.assertEqual(swap_calls[0], 1)
+        installed = jobs.records()[CODE]
+        self.assertEqual(installed["phase"], "installed")
+        self.assertEqual(installed["installed_sha1"], hashlib.sha1(new_bytes).hexdigest())
+        self.assertFalse((work / "incoming.mp4").exists())
+        self.assertTrue((self.original.parent / direct.MARKER).is_file())
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
     def test_direct_install_checks_real_video_stream_without_full_decode(self):
