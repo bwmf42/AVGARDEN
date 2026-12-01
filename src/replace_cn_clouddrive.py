@@ -2,12 +2,13 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import io
 import json
 import posixpath
 import re
 import struct
+import time
 from urllib.parse import urlsplit
 
 from qb_file_selection import magnet_info_hash
@@ -18,6 +19,53 @@ from weekly_store import atomic_write_json
 
 SERVICE = "/clouddrive.CloudDriveFileSrv/"
 MAX_RESPONSE = 8 * 1024 * 1024
+DOWNLOAD_BYTES_PER_SECOND = 24 * 1024 * 1024
+HEALTH_INTERVAL = 15
+DEFAULT_HEALTH_URL = "http://server:31471/api/version"
+
+
+class DownloadHealth:
+    def __init__(self, url, timeout):
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            raise Refused("invalid direct 115 Server health URL") from None
+        require(parts.scheme in ("http", "https") and parts.hostname and parts.username is None
+                and not parts.fragment, "invalid direct 115 Server health URL")
+        self.connect = HTTPSConnection if parts.scheme == "https" else HTTPConnection
+        self.host, self.port, self.timeout = parts.hostname, port, timeout
+        self.route = parts.path or "/"
+        if parts.query:
+            self.route += "?" + parts.query
+
+    def check(self):
+        # One direct GET, with no redirects, proxies or automatic retries.
+        connection = self.connect(self.host, self.port, timeout=self.timeout)
+        try:
+            connection.request("GET", self.route)
+            with connection.getresponse() as response:
+                require(response.status == 200, "paused direct 115 download: Server health probe failed")
+        except (OSError, HTTPException):
+            raise Refused("paused direct 115 download: Server health probe failed") from None
+        finally:
+            connection.close()
+
+
+class PacedDownload:
+    def __init__(self, stream, health, last_probe):
+        self.stream, self.health, self.last_probe = stream, health, last_probe
+
+    def read(self, count):
+        if time.monotonic() - self.last_probe >= HEALTH_INTERVAL:
+            self.health.check()
+            self.last_probe = time.monotonic()
+        start = time.monotonic()
+        block = self.stream.read(count)
+        delay = len(block) / DOWNLOAD_BYTES_PER_SECOND - (time.monotonic() - start)
+        if delay > 0:
+            time.sleep(delay)
+        return block
 
 
 def varint(value):
@@ -210,8 +258,9 @@ class Entry:
 
 
 class Direct115Provider:
-    def __init__(self, client, parent, workspace):
+    def __init__(self, client, parent, workspace, *, health_url=DEFAULT_HEALTH_URL, health_timeout=10):
         self.client, self.parent, self.workspace = client, parent, workspace
+        self.health = DownloadHealth(health_url, health_timeout)
         require(parent.startswith("/") and len(parent.split("/")) >= 3 and
                 all(part not in ("", ".", "..") for part in parent[1:].split("/"))
                 and "\\" not in parent and all(ord(c) >= 32 for c in parent),
@@ -295,6 +344,8 @@ class Direct115Provider:
     def open_file(self, receipt, item):
         root, _ = self.paths(receipt.request_id)
         path = root + "/" + item.path
+        self.health.check()
+        last_probe = time.monotonic()
         with self.client.open_file(path, item.size) as response:
-            yield response
+            yield PacedDownload(response, self.health, last_probe)
         require(self.status(receipt.request_id, receipt.info_hash) == receipt, "115 completed receipt changed during read")

@@ -1358,8 +1358,11 @@ def dedicated_owner():
 
 def main(*, daily=False):
     if direct_115_enabled():
-        jobs = direct_115_jobs()
-        return _scan(daily=True, cloud=jobs, daily_pages=3, reconcile_cloud=False) if daily else 0
+        if not daily:
+            return 0
+        merge_completed_chinese(sweep=False)
+        _refill_weekly_gaps()
+        return _scan(daily=True, cloud=direct_115_jobs(), daily_pages=3, reconcile_cloud=False)
     if dedicated_owner():
         if daily:
             merge_completed_chinese(sweep=False)  # finish only existing qB work
@@ -1371,13 +1374,13 @@ def direct_115_enabled():
     return os.environ.get("REPLACE_CN_DIRECT_115") == "1"
 
 
-def direct_115_jobs():
+def direct_115_jobs(*, for_rollback=False):
     import stat
     from pathlib import Path
     from src.replace_cn_cloud import require
-    from src.replace_cn_clouddrive import CloudDriveClient, Direct115Provider
+    from src.replace_cn_clouddrive import DEFAULT_HEALTH_URL, CloudDriveClient, Direct115Provider
     from src.replace_cn_direct import DirectReplacements
-    from src.replace_cn_handoff import publish_json
+    from src.replace_cn_handoff import env_positive, publish_json
 
     def guard(code, folder):
         require(not dedicated_owner(), "standalone replacement owner still active")
@@ -1396,11 +1399,15 @@ def direct_115_jobs():
     info = workspace.stat()
     require(info.st_uid == os.geteuid() and not stat.S_IMODE(info.st_mode) & 0o077,
             "direct 115 workspace must be private")
-    token_file = Path(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE", ""))
-    require(token_file.is_absolute() and token_file.is_file(), "CloudDrive2 credential file is required")
-    client = CloudDriveClient(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_URL", ""),
-                              token_file.read_text(encoding="ascii").strip())
-    provider = Direct115Provider(client, os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER", ""), workspace)
+    provider = None
+    if not for_rollback:
+        token_file = Path(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE", ""))
+        require(token_file.is_absolute() and token_file.is_file(), "CloudDrive2 credential file is required")
+        client = CloudDriveClient(os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_URL", ""),
+                                  token_file.read_text(encoding="ascii").strip())
+        provider = Direct115Provider(client, os.environ.get("REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER", ""), workspace,
+                                     health_url=os.environ.get("REPLACE_CN_HEALTH_URL") or DEFAULT_HEALTH_URL,
+                                     health_timeout=env_positive("REPLACE_CN_HEALTH_TIMEOUT", "10"))
     journal = Path(PENDING_FILE).with_name("chinese_115_jobs.json")
     return DirectReplacements(SAVE_PATH, journal, guard, validate_video_file, is_promo=is_promo_video,
                               workspace=workspace, provider=provider, mark_installed=mark)
@@ -1484,12 +1491,14 @@ def _add_qb_replacement(avid, target_dirname, magnet):
 
 def _run_replacement(backfill, dry_run, since, stats, cloud=None, *, daily_pages=None, reconcile_cloud=True):
     from src.replace_cn_cloud import Refused
+    from src.replace_cn_direct import DirectReplacements
     from src.weekly import chinese_forum  # lazy: merge/sweep 不依赖论坛模块
 
     mode = "backfill" if backfill else "daily"
     log(f"=== Start mode={mode} dry_run={dry_run} ===")
     log(f"SAVE_PATH={SAVE_PATH}")
     chinese_forum.set_proxy(PROXY)
+    maintain_weekly = not dry_run and (cloud is None or isinstance(cloud, DirectReplacements))
 
     # 0. 先合并已完成的中文字幕版
     if not dry_run and cloud is None:
@@ -1600,7 +1609,7 @@ def _run_replacement(backfill, dry_run, since, stats, cloud=None, *, daily_pages
         if exists:
             log(f"  Skip {avid}: already in {location} ({reason})")
             # 尝试更新 Weekly 未看磁链（不添加下载）
-            updated, update_reason = (False, "dry run") if dry_run or cloud is not None else update_weekly_magnet_if_unwatched(avid, magnet)
+            updated, _ = update_weekly_magnet_if_unwatched(avid, magnet) if maintain_weekly else (False, "")
             if updated:
                 weekly_updated += 1
                 log(f"    → Updated weekly magnet for {avid}")
@@ -1616,6 +1625,8 @@ def _run_replacement(backfill, dry_run, since, stats, cloud=None, *, daily_pages
                 options = {"companions": companions} if companions else {}
                 if cloud.start(avid, target_dirname, magnet, missing[avid].get("original"), **options):
                     added += 1
+                    if maintain_weekly:
+                        update_weekly_magnet(avid, magnet)
                 else:
                     existing_qb += 1
             except Exception as exc:
@@ -1652,8 +1663,13 @@ def _run_replacement(backfill, dry_run, since, stats, cloud=None, *, daily_pages
 def cli(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rollback-115", metavar="REQUEST_ID", help="restore the recorded original")
+    restore = parser.add_mutually_exclusive_group()
+    restore.add_argument("--rollback-115", metavar="REQUEST_ID", help="restore the recorded original")
+    restore.add_argument("--rollback-direct-115", metavar="REQUEST_ID", help="restore an approved direct 115 original")
     args = parser.parse_args(argv)
+    if args.rollback_direct_115:
+        print(direct_115_jobs(for_rollback=True).rollback(args.rollback_direct_115))
+        return 0
     if args.rollback_115:
         if dedicated_owner():
             raise ValueError("use the dedicated job for rollback")

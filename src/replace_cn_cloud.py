@@ -306,6 +306,7 @@ VIDEO_EXTENSIONS = {
 class CloudReplacements:
     supports_companions = False
     verify_media_contents = True
+    probe_staged_video = False
 
     def __init__(self, library, journal, guard, validate, *, is_promo, provider=None, workspace=None):
         self.library = Path(library).resolve()
@@ -521,8 +522,9 @@ class CloudReplacements:
             new_hash = receive(stream, stage, item.size, item.sha256, item.sha1)
         require(not old_sha256 or new_hash != old_sha256, "remote file matches original")
         job["received_sha256"] = new_hash
-        if self.verify_media_contents:
+        if self.verify_media_contents or self.probe_staged_video:
             require(self.validate(str(stage)), "local main video validation failed")
+        if self.verify_media_contents:
             verify_full_decode(stage)
         return True
 
@@ -648,12 +650,13 @@ class CloudReplacements:
         sync_dir(work)
         self.exchange_finished(jobs, job, restore)
 
-    def rollback(self, request_id):
+    def rollback(self, request_id, *, workflow=None):
         with json_update_lock(str(self.journal)):
             jobs = self.records()
             matches = [j for j in jobs.values() if j["request_id"] == request_id]
             require(len(matches) == 1, "unknown replacement request")
             job = matches[0]
+            require(workflow is None or job.get("workflow") == workflow, "replacement workflow mismatch")
             if job["phase"] == "rolled_back":
                 path = self.destination(job)
                 require(signature(path) == job.get("local_restore", job["backup"])

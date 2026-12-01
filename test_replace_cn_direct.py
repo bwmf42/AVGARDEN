@@ -2,10 +2,15 @@ import hashlib
 import io
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +18,8 @@ import launcher
 import main_video
 import replace_chinese as rc
 from src import p115_offline
-from src.replace_cn_cloud import Refused, signature
+from src.replace_cn_cloud import CloudFile, Receipt, Refused, receive, signature
+from src import replace_cn_clouddrive as clouddrive
 from src.replace_cn_clouddrive import Direct115Provider, Entry, Fields, grpc_frames, text_field, varint
 from src import replace_cn_direct as direct
 from src.weekly import chinese_forum
@@ -66,6 +72,7 @@ class FakeCloudDrive:
 
 class DirectWorkflowTest(unittest.TestCase):
     def setUp(self):
+        self.validate_video_file = rc.validate_video_file
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
@@ -91,9 +98,11 @@ class DirectWorkflowTest(unittest.TestCase):
             patch.object(rc, "PENDING_FILE", str(root / "chinese_pending.json")),
             patch.object(main_video, "MAIN_VIDEO_MIN_SIZE", 1),
             patch("src.replace_cn_clouddrive.CloudDriveClient", return_value=self.client),
+            patch.object(clouddrive.DownloadHealth, "check"),
             patch.object(rc, "cloud_target_idle"), patch.object(rc, "qb_has_cn_avid", return_value=False),
             patch.object(rc, "avid_exists_in_system", return_value=(False, None, "")),
             patch.object(rc, "log_write"), patch.object(rc, "is_promo_video", return_value=False),
+            patch.object(rc, "validate_video_file", return_value=True),
             patch.object(p115_offline, "load_config", return_value={"enabled": True, "cookies": "fixture"}),
         ):
             mocked.start()
@@ -104,12 +113,16 @@ class DirectWorkflowTest(unittest.TestCase):
                 patch.object(chinese_forum, "ForumClient") as forum, \
                 patch.object(chinese_forum, "get_list_until", return_value=[{"id": CODE}]) as listing, \
                 patch.object(chinese_forum, "fetch_magnets_for_targets", return_value={CODE: {"magnet": MAGNET}}), \
-                patch.object(rc, "merge_completed_chinese") as legacy:
+                patch.object(rc, "merge_completed_chinese") as legacy, \
+                patch.object(rc, "_refill_weekly_gaps") as refill, \
+                patch.object(rc, "update_weekly_magnet") as update_weekly:
             forum.return_value.ensure_safe.return_value = True
             forum.return_value.request_failed = False
             self.assertEqual(rc.main(daily=True), 0)
             self.assertEqual(listing.call_args.kwargs["max_pages"], 3)
-            legacy.assert_not_called()
+            legacy.assert_called_once_with(sweep=False)
+            refill.assert_called_once_with()
+            update_weekly.assert_called_once_with(CODE, MAGNET)
         submit.assert_called_once()
         self.assertEqual(submit.call_args.args, (MAGNET,))
         self.assertEqual(submit.call_args.kwargs["expected_dir_id"], 101)
@@ -120,8 +133,11 @@ class DirectWorkflowTest(unittest.TestCase):
         rc.poll_direct_115()
         self.assertEqual(self.original.read_bytes(), b"old version")
         self.client.receipt(2)
+        with patch("src.replace_cn_cloud.verify_full_decode") as decode:
+            rc.poll_direct_115()
+        decode.assert_not_called()
         rc.poll_direct_115()
-        rc.poll_direct_115()
+        rc.validate_video_file.assert_called_once()
         jobs = json.loads(self.journal.read_text())
         self.assertEqual(jobs[CODE]["phase"], "installed")
         self.assertEqual(self.original.read_bytes(), CONTENT)
@@ -146,6 +162,70 @@ class DirectWorkflowTest(unittest.TestCase):
         self.client.receipt(2)
         self.assertEqual(jobs.reconcile(lambda _: None), 0)
         return jobs, jobs.records()[CODE]["request_id"]
+
+    def test_daily_maintenance_runs_even_when_no_candidate_or_adapter_is_missing(self):
+        self.original.unlink()
+        with patch.object(rc, "merge_completed_chinese") as merge, \
+                patch.object(rc, "_refill_weekly_gaps") as refill, \
+                patch.object(chinese_forum, "ForumClient") as forum:
+            self.assertEqual(rc.main(daily=True), 0)
+            forum.assert_not_called()
+            with patch.object(rc, "direct_115_jobs", side_effect=Refused("no credential")), self.assertRaises(Refused):
+                rc.main(daily=True)
+        self.assertEqual(merge.call_count, 2)
+        self.assertEqual(refill.call_count, 2)
+
+    def test_rollback_command_works_without_cloud_configuration_and_checks_workflow(self):
+        jobs, key = self.install_fixture()
+        with patch.dict(os.environ, {"REPLACE_CN_DIRECT_115": "0", "REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE": ""}), \
+                patch.object(clouddrive, "CloudDriveClient") as client, redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(ValueError, "require separately authorized restoration"):
+                rc.cli(["--rollback-115", key])
+            self.assertEqual(rc.cli(["--rollback-direct-115", key]), 0)
+            self.assertEqual(rc.cli(["--rollback-direct-115", key]), 0)
+            client.assert_not_called()
+        self.assertEqual(output.getvalue().splitlines(), ["rolled_back", "rolled_back"])
+        self.assertEqual(self.original.read_bytes(), b"old version")
+        records = jobs.records()
+        records[CODE].pop("workflow")
+        jobs.save(records)
+        with self.assertRaisesRegex(Refused, "workflow mismatch"):
+            rc.cli(["--rollback-direct-115", key])
+
+    def test_staged_probe_failure_and_foreign_sidecar_block_install(self):
+        jobs = rc.direct_115_jobs()
+        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.client.receipt(2)
+        logs = []
+        with patch.object(rc, "validate_video_file", return_value=False):
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 1)
+        self.assertIn("local main video validation failed", logs[-1])
+        foreign = {"data": "", "access": [os.geteuid() + 1, os.getegid(), 0o644], "mtime_ns": 0}
+        with patch.object(direct, "snapshot_sidecar", return_value=foreign):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+        self.assertIn("replacement sidecar owner or group cannot be preserved", logs[-1])
+        self.assertEqual(self.original.read_bytes(), b"old version")
+        self.assertEqual(jobs.records()[CODE]["phase"], "awaiting_receipt")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
+    def test_direct_install_checks_real_video_stream_without_full_decode(self):
+        video = self.work.parent / "generated.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1",
+                        "-frames:v", "1", "-c:v", "mpeg4", str(video)],
+                       check=True, capture_output=True, timeout=10)
+        content = video.read_bytes()
+        with patch.object(rc, "validate_video_file", wraps=self.validate_video_file) as validate, \
+                patch("src.replace_cn_cloud.verify_full_decode") as decode, \
+                patch.object(self.client, "open_file", side_effect=lambda *_: io.BytesIO(content)), \
+                patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+            jobs = rc.direct_115_jobs()
+            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+            self.client.receipt(2, content=content)
+            self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        validate.assert_called_once()
+        decode.assert_not_called()
+        self.assertEqual(self.original.read_bytes(), content)
 
     def test_restores_prior_sidecars_after_interrupted_rollback(self):
         folder = self.original.parent
@@ -260,6 +340,95 @@ class DirectWorkflowTest(unittest.TestCase):
 
 
 class DirectTransportTest(unittest.TestCase):
+    def test_production_pacing_does_not_accumulate_credit_during_health_probe(self):
+        health = clouddrive.DownloadHealth(clouddrive.DEFAULT_HEALTH_URL, 10)
+        reader = clouddrive.PacedDownload(io.BytesIO(b"x" * (1024 * 1024)), health, 0)
+        clock = [15.0]
+
+        def check():
+            clock[0] += 5
+
+        with patch.object(health, "check", side_effect=check) as probe, \
+                patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(clouddrive.time, "sleep") as sleep:
+            self.assertEqual(len(reader.read(1024 * 1024)), 1024 * 1024)
+        probe.assert_called_once()
+        self.assertAlmostEqual(sleep.call_args.args[0], 1 / 24)
+
+    def test_http_transfer_is_paced_and_timeouts_close_it_until_next_attempt(self):
+        content = b"x" * (2 * 1024 * 1024)
+        item = CloudFile("3", CODE + ".mp4", len(content), sha1=hashlib.sha1(content).hexdigest())
+        receipt = Receipt("a" * 32, HASH, "id", "complete", (item,))
+        hits = {"health": 0, "download": 0}
+        finish_timeout = Event()
+        failed_probe = 2
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    hits["health"] += 1
+                    if hits["health"] == failed_probe:
+                        finish_timeout.wait(2)
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                elif self.path == "/static/media":
+                    hits["download"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(content)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                else:
+                    self.send_error(404)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, TemporaryDirectory() as tmp:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                client = clouddrive.CloudDriveClient(origin, "fixture")
+                stage = Path(tmp) / "incoming.mp4"
+                provider = Direct115Provider(client, PARENT, stage.parent, health_url=origin + "/health",
+                                             health_timeout=0.2)
+                with patch.object(client, "unary", return_value=Fields(text_field(1, "/static/media"))), \
+                        patch.object(provider, "status", return_value=receipt), \
+                        patch.object(clouddrive, "HEALTH_INTERVAL", 0.15), \
+                        patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024):
+                    with self.assertRaisesRegex(Refused, "Server health probe failed"):
+                        with provider.open_file(receipt, item) as stream:
+                            receive(stream, stage, item.size, "", item.sha1)
+                    self.assertEqual(hits, {"health": 2, "download": 1})
+                    self.assertFalse(stage.exists())
+                    self.assertFalse(stage.with_name(".copying").exists())
+                    finish_timeout.set()
+                    start = time.monotonic()
+                    with provider.open_file(receipt, item) as stream:
+                        receive(stream, stage, item.size, "", item.sha1)
+                    self.assertGreaterEqual(time.monotonic() - start, 0.49)
+                    self.assertEqual(hits["download"], 2)
+                    self.assertEqual(stage.read_bytes(), content)
+            finally:
+                finish_timeout.set()
+                server.shutdown()
+                thread.join()
+
+    def test_unhealthy_server_prevents_opening_download(self):
+        item = CloudFile("3", CODE + ".mp4", 1)
+        receipt = Receipt("a" * 32, HASH, "id", "complete", (item,))
+        client = FakeCloudDrive()
+        provider = Direct115Provider(client, PARENT, Path("/tmp"))
+        with patch.object(provider.health, "check", side_effect=Refused("Server health probe failed")), \
+                patch.object(client, "open_file") as opened, self.assertRaisesRegex(Refused, "health probe failed"):
+            with provider.open_file(receipt, item):
+                self.fail("transfer started")
+        opened.assert_not_called()
+
     def test_size_fields_and_grpc_stream_boundaries(self):
         payload = number(4, 6625999900) + text_field(1, CODE)
         frame = b"\0" + len(payload).to_bytes(4, "big") + payload
@@ -289,3 +458,26 @@ class DirectTransportTest(unittest.TestCase):
             launcher.merge_watcher()
         imported.return_value.poll_direct_115.assert_called_once()
         imported.return_value.main.assert_not_called()
+
+    def test_watcher_backs_off_after_long_poll_and_logs_only_safe_details(self):
+        for error, message in ((Refused("direct 115 workspace must be private"), "workspace must be private"),
+                               (ValueError("private configuration"), "ValueError")):
+            with self.subTest(error=type(error).__name__):
+                clock = [0]
+
+                def poll():
+                    clock[0] += 600
+                    raise error
+
+                with patch.dict(os.environ, {"REPLACE_CN_DIRECT_115": "1", "MERGE_ENABLE": "1"}), \
+                        patch.object(launcher, "running", True), patch.object(launcher, "log") as log, \
+                        patch.object(launcher, "next_merge_target", side_effect=lambda now: now + timedelta(minutes=1)), \
+                        patch.object(launcher.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(launcher.time, "sleep", side_effect=lambda _: setattr(launcher, "running", False)), \
+                        patch("importlib.import_module") as imported:
+                    imported.return_value.poll_direct_115.side_effect = poll
+                    launcher.merge_watcher()
+                imported.return_value.poll_direct_115.assert_called_once()
+                deferred = log.call_args_list[0].args[0]
+                self.assertIn(message, deferred)
+                self.assertNotIn("private configuration", deferred)

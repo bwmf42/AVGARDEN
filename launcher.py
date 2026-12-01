@@ -303,6 +303,7 @@ def merge_watcher():
     关闭：MERGE_ENABLE=0
     """
     import importlib
+    from src.replace_cn_cloud import Refused
 
     if os.environ.get("MERGE_ENABLE", "1").strip().lower() in ("0", "false", "no", "off"):
         log("Merge watcher disabled (MERGE_ENABLE=0)")
@@ -316,11 +317,13 @@ def merge_watcher():
         now = time.monotonic()
         if not direct or now < next_poll:
             return
-        next_poll = now + 300
         try:
             importlib.import_module("replace_chinese").poll_direct_115()
         except Exception as exc:
-            log(f"Direct 115 reconciliation deferred ({type(exc).__name__})")
+            reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+            log(f"Direct 115 reconciliation deferred ({reason})")
+        finally:
+            next_poll = time.monotonic() + 300
 
     def wait(seconds):
         slept = 0.0
@@ -354,8 +357,9 @@ def merge_watcher():
             mark_merge_completed(run_day)
             log(f"Chinese library scan completed ({run_day})")
         except Exception as e:
-            log(f"Merge watcher error: {e}")
-            log_write("ReplaceCN", f"每日中文替换扫描失败: {e}")
+            reason = type(e).__name__ if direct and not isinstance(e, Refused) else str(e)
+            log(f"Merge watcher error: {reason}")
+            log_write("ReplaceCN", f"每日中文替换扫描失败: {reason}")
             # 失败不 mark，当天窗口内可再排一次
             if direct:
                 wait(3600)

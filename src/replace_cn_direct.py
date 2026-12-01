@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from src.replace_cn_cloud import CloudReplacements, access_identity, require, signature, sync_dir
@@ -65,6 +66,7 @@ def restore_sidecar(path, original):
 
 class DirectReplacements(CloudReplacements):
     verify_media_contents = False
+    probe_staged_video = True
     terminal_phases = CloudReplacements.terminal_phases + ("stalled",)
 
     def __init__(self, *args, mark_installed, **kwargs):
@@ -82,10 +84,20 @@ class DirectReplacements(CloudReplacements):
     def describe_request(self, job, magnet):
         job["workflow"] = WORKFLOW
 
+    def workspace_for(self, job):
+        require(self.workspace is None or Path(job["workspace"]) == self.workspace,
+                "recorded direct 115 workspace differs from configuration")
+        return super().workspace_for(job)
+
     def prepare_install(self, jobs, job):
         folder = self.destination(job).parent
         # Save the exact prior bytes before either sidecar can be overwritten.
-        job["sidecars_before"] = {name: snapshot_sidecar(folder / name) for name in SIDECARS}
+        sidecars = {name: snapshot_sidecar(folder / name) for name in SIDECARS}
+        info = folder.stat()
+        gid = info.st_gid if info.st_mode & stat.S_ISGID else os.getegid()
+        require(all(sidecar is None or sidecar["access"][:2] == [os.geteuid(), gid]
+                    for sidecar in sidecars.values()), "replacement sidecar owner or group cannot be preserved")
+        job["sidecars_before"] = sidecars
         self.save(jobs)
         super().prepare_install(jobs, job)
 
@@ -143,5 +155,5 @@ class DirectReplacements(CloudReplacements):
         return super().exchange_finished(jobs, job, restore)
 
     def rollback(self, request_id):
-        super().rollback(request_id)
+        super().rollback(request_id, workflow=WORKFLOW)
         return "rolled_back"
