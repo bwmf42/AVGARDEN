@@ -24,6 +24,10 @@ HEALTH_INTERVAL = 15
 DEFAULT_HEALTH_URL = "http://server:31471/api/version"
 
 
+class ServerUnhealthy(Refused):
+    pass
+
+
 class DownloadHealth:
     def __init__(self, url, timeout):
         try:
@@ -45,11 +49,13 @@ class DownloadHealth:
         try:
             connection.request("GET", self.route)
             with connection.getresponse() as response:
-                require(response.status == 200, "paused direct 115 download: Server health probe failed")
+                healthy = response.status == 200
         except (OSError, HTTPException):
-            raise Refused("paused direct 115 download: Server health probe failed") from None
+            healthy = False
         finally:
             connection.close()
+        if not healthy:
+            raise ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
 
 
 class PacedDownload:

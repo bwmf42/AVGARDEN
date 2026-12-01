@@ -508,7 +508,8 @@ class CloudReplacements:
         job["file"] = identity
         self.save(jobs)
         path = self.destination(job)
-        require(signature(path) == job["original"], "original identity changed")
+        original_info = path.lstat()
+        require(stat_signature(original_info) == job["original"], "original identity changed")
         self.check_target(job["code"], job["folder"], job.get("companions", ()))
         work = self.workspace_for(job)
         access = self.check_original_access(path, work, job.get("access"))
@@ -520,15 +521,25 @@ class CloudReplacements:
         stage = work / "incoming.mp4"
         with self.provider.open_file(receipt, item) as stream:
             new_hash = receive(stream, stage, item.size, item.sha256, item.sha1)
-        require(not old_sha256 or new_hash != old_sha256, "remote file matches original")
         job["received_sha256"] = new_hash
+        self.finish_download(jobs, job, stage, original_info)
+        return True
+
+    def finish_download(self, jobs, job, stage, original_info):
+        self.validate_download(job, stage)
+
+    def validate_download(self, job, stage):
+        require(not job["old_sha256"] or job["received_sha256"] != job["old_sha256"],
+                "remote file matches original")
         if self.verify_media_contents or self.probe_staged_video:
             require(self.validate(str(stage)), "local main video validation failed")
         if self.verify_media_contents:
             verify_full_decode(stage)
-        return True
 
-    def prepare_install(self, jobs, job):
+    def backup_reader(self, source):
+        return source
+
+    def prepare_install(self, jobs, job, *, expected_stage=None):
         path = self.destination(job)
         work = self.workspace_for(job)
         stage, backup = work / "incoming.mp4", work / "original"
@@ -536,15 +547,17 @@ class CloudReplacements:
         original_info = path.lstat()
         checksum = job["old_sha256"] if self.verify_media_contents else None
         with path.open("rb") as old:
-            receive(old, backup, job["original"][2], checksum)
+            receive(self.backup_reader(old), backup, job["original"][2], checksum)
             require(stat_signature(os.fstat(old.fileno())) == job["original"], "original changed during backup")
         preserve_access(path, backup)
         os.utime(backup, ns=(original_info.st_atime_ns, original_info.st_mtime_ns))
+        staged = signature(stage)
+        require(expected_stage is None or staged == expected_stage, "downloaded file identity changed")
         preserve_access(path, stage)
         sync_file(backup)
         sync_file(stage)
         sync_dir(work)
-        job.update(phase="installing", staged=signature(stage), backup=signature(backup))
+        job.update(phase="installing", staged=staged, backup=signature(backup))
         self.save(jobs)
         self.exchange(jobs, job)
 

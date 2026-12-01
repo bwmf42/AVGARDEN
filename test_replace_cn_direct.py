@@ -155,13 +155,17 @@ class DirectWorkflowTest(unittest.TestCase):
         for name in direct.SIDECARS:
             self.assertFalse((self.original.parent / name).exists())
 
-    def install_fixture(self):
+    def start_fixture(self):
         jobs = rc.direct_115_jobs()
         with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
             self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
         self.client.receipt(2)
-        self.assertEqual(jobs.reconcile(lambda _: None), 0)
         return jobs, jobs.records()[CODE]["request_id"]
+
+    def install_fixture(self):
+        jobs, key = self.start_fixture()
+        self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        return jobs, key
 
     def test_daily_maintenance_runs_even_when_no_candidate_or_adapter_is_missing(self):
         self.original.unlink()
@@ -192,21 +196,84 @@ class DirectWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "workflow mismatch"):
             rc.cli(["--rollback-direct-115", key])
 
-    def test_staged_probe_failure_and_foreign_sidecar_block_install(self):
-        jobs = rc.direct_115_jobs()
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
-        self.client.receipt(2)
+    def assert_blocked_without_redownload(self, reason):
         logs = []
-        with patch.object(rc, "validate_video_file", return_value=False):
+        with patch.object(self.client, "open_file", wraps=self.client.open_file) as opened:
             self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 1)
-        self.assertIn("local main video validation failed", logs[-1])
+            for _ in range(2):
+                self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+        job = rc.direct_115_jobs().records()[CODE]
+        self.assertEqual(job["phase"], "blocked")
+        self.assertEqual(job["blocked_reason"], reason)
+        self.assertIn("blocked_at", job)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("blocked: " + reason, logs[0])
+        self.assertTrue((self.work / job["request_id"] / "incoming.mp4").is_file())
+
+    def test_staged_probe_failure_blocks_without_redownload(self):
+        self.start_fixture()
+        with patch.object(rc, "validate_video_file", return_value=False):
+            self.assert_blocked_without_redownload("local main video validation failed")
+        self.assertEqual(self.original.read_bytes(), b"old version")
+
+    def test_foreign_sidecar_blocks_without_redownload(self):
+        self.start_fixture()
         foreign = {"data": "", "access": [os.geteuid() + 1, os.getegid(), 0o644], "mtime_ns": 0}
         with patch.object(direct, "snapshot_sidecar", return_value=foreign):
-            self.assertEqual(jobs.reconcile(logs.append), 1)
-        self.assertIn("replacement sidecar owner or group cannot be preserved", logs[-1])
+            self.assert_blocked_without_redownload("replacement sidecar owner or group cannot be preserved")
         self.assertEqual(self.original.read_bytes(), b"old version")
-        self.assertEqual(jobs.records()[CODE]["phase"], "awaiting_receipt")
+
+    def test_original_changed_during_backup_blocks_without_redownload(self):
+        self.start_fixture()
+        copy = direct.DirectReplacements.backup_reader
+
+        def change_original(transaction, source):
+            self.original.write_bytes(b"new version")
+            changed_time = self.old_time + 1_000_000_000
+            os.utime(self.original, ns=(changed_time, changed_time))
+            return copy(transaction, source)
+
+        with patch.object(direct.DirectReplacements, "backup_reader", change_original):
+            self.assert_blocked_without_redownload("original changed during backup")
+        self.assertEqual(self.original.read_bytes(), b"new version")
+
+    def test_backup_health_pause_reuses_download_on_next_poll(self):
+        original = b"x" * (2 * 1024 * 1024)
+        self.original.write_bytes(original)
+        self.old_time = self.original.stat().st_mtime_ns
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        clock = [0.0]
+        logs = []
+
+        def sleep(delay):
+            clock[0] += delay
+
+        pause = clouddrive.ServerUnhealthy("paused direct 115 transfer: Server health probe failed")
+        with patch.object(self.client, "open_file", wraps=self.client.open_file) as opened, \
+                patch.object(clouddrive.DownloadHealth, "check",
+                             side_effect=[None, None, pause, None, None, None]) as probes, \
+                patch.object(clouddrive, "HEALTH_INTERVAL", 0.2), \
+                patch.object(clouddrive, "DOWNLOAD_BYTES_PER_SECOND", 4 * 1024 * 1024), \
+                patch.object(clouddrive.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(clouddrive.time, "sleep", side_effect=sleep):
+            self.assertEqual(jobs.reconcile(logs.append), 1)
+            self.assertEqual(probes.call_count, 3)
+            self.assertAlmostEqual(clock[0] - len(CONTENT) / (4 * 1024 * 1024), 0.25)
+            checkpoint = jobs.records()[CODE]
+            self.assertEqual(checkpoint["phase"], "downloaded")
+            self.assertEqual(checkpoint["staged"], signature(work / "incoming.mp4"))
+            self.assertFalse((work / ".copying").exists())
+            self.assertFalse((work / "original").exists())
+            self.assertEqual(self.original.read_bytes(), original)
+            self.assertIn("Server health probe failed", logs[-1])
+            self.assertEqual(rc.direct_115_jobs().reconcile(logs.append), 0)
+            opened.assert_called_once()
+        self.assertEqual(jobs.records()[CODE]["phase"], "installed")
+        self.assertEqual((work / "original").read_bytes(), original)
+        self.assertEqual(self.original.read_bytes(), CONTENT)
+        self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
     def test_direct_install_checks_real_video_stream_without_full_decode(self):

@@ -6,6 +6,7 @@
 - 审改后仍完成已有 qB 中文任务及 Weekly 补量。直连下载限速 24 MiB/s，Server 探测超时暂停。换版前确认视频流和旁车属主，新增人工回滚入口。
 - 先前 NAS 库外验证使用现役镜像内的 `curl_cffi 0.10.0`。完成 IPZZ-890 整片 SHA-1 核对、zfuse 原位换版与两次断网回滚。证据见本机 `~/Documents/Codex/2026-12-01/issue61-rollback/report.md`。
 - 本次审改验证见本机 `~/Documents/Codex/2026-12-01/issue61-opus-fixes/report.md`。真实 115 新提交、生产调度、正式库换版和回滚仍待单独授权验证。
+- 第二轮复核后，已校验取件有持久登记，确定性拒绝进入 `blocked`，旧片备份健康暂停后复用本地暂存件。本轮本地证据见 `~/Documents/Codex/2026-12-01/issue61-opus-fixes2/report.md`。
 
 ## 2026-11-29 事项 36 每日换版
 

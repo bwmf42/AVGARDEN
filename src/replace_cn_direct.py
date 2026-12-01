@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 
-from src.replace_cn_cloud import CloudReplacements, access_identity, require, signature, sync_dir
+from src.replace_cn_cloud import CloudReplacements, Refused, access_identity, require, signature, sync_dir, sync_file
 from src.replace_cn_handoff import local_day, read_regular
 
 
@@ -67,7 +68,7 @@ def restore_sidecar(path, original):
 class DirectReplacements(CloudReplacements):
     verify_media_contents = False
     probe_staged_video = True
-    terminal_phases = CloudReplacements.terminal_phases + ("stalled",)
+    terminal_phases = CloudReplacements.terminal_phases + ("stalled", "blocked")
 
     def __init__(self, *args, mark_installed, **kwargs):
         super().__init__(*args, **kwargs)
@@ -89,6 +90,20 @@ class DirectReplacements(CloudReplacements):
                 "recorded direct 115 workspace differs from configuration")
         return super().workspace_for(job)
 
+    def finish_download(self, jobs, job, stage, original_info):
+        os.utime(stage, ns=(original_info.st_atime_ns, original_info.st_mtime_ns))
+        sync_file(stage)
+        sync_dir(stage.parent)
+        job.update(phase="downloaded", staged=signature(stage))
+        self.save(jobs)
+
+    def backup_reader(self, source):
+        from src.replace_cn_clouddrive import PacedDownload
+
+        health = self.provider.health
+        health.check()
+        return PacedDownload(source, health, time.monotonic())
+
     def prepare_install(self, jobs, job):
         folder = self.destination(job).parent
         # Save the exact prior bytes before either sidecar can be overwritten.
@@ -99,28 +114,43 @@ class DirectReplacements(CloudReplacements):
                     for sidecar in sidecars.values()), "replacement sidecar owner or group cannot be preserved")
         job["sidecars_before"] = sidecars
         self.save(jobs)
-        super().prepare_install(jobs, job)
+        super().prepare_install(jobs, job, expected_stage=job["staged"])
 
     def advance(self, jobs, job):
         if job.get("workflow") != WORKFLOW:
             return
-        if job["phase"] != "awaiting_receipt":
+        if job["phase"] not in ("awaiting_receipt", "downloaded"):
             return super().advance(jobs, job)
         today = datetime.now().date()
         if any(row is not job and row.get("workflow") == WORKFLOW and row.get("installed_at")
                and local_day(row["installed_at"]) == today for row in jobs.values()):
             return
-        staged = self.stage_receipt(jobs, job)
-        if staged:
-            original = self.destination(job).stat()
-            os.utime(self.workspace_for(job) / "incoming.mp4",
-                     ns=(original.st_atime_ns, original.st_mtime_ns))
-            self.prepare_install(jobs, job)
-        elif staged is None:
+        downloaded = job["phase"] == "downloaded" or self.stage_receipt(jobs, job)
+        if downloaded:
+            self.install_downloaded(jobs, job)
+        elif downloaded is None:
             now = datetime.now(timezone.utc)
             if now - datetime.fromisoformat(job["created_at"]) >= timedelta(hours=6):
                 job.update(phase="stalled", stalled_at=now.isoformat())
                 self.save(jobs)
+
+    def install_downloaded(self, jobs, job):
+        from src.replace_cn_clouddrive import ServerUnhealthy
+
+        try:
+            stage = self.workspace_for(job) / "incoming.mp4"
+            require(stage.is_file() and signature(stage) == job["staged"], "downloaded file identity changed")
+            require(signature(self.destination(job)) == job["original"], "original identity changed")
+            self.validate_download(job, stage)
+            self.prepare_install(jobs, job)
+        except ServerUnhealthy:
+            raise  # Keep the verified download and retry only the local installation.
+        except Refused as exc:
+            if job["phase"] == "downloaded":
+                job.update(phase="blocked", blocked_at=datetime.now(timezone.utc).isoformat(),
+                           blocked_reason=str(exc))
+                self.save(jobs)
+            raise
 
     def rollback_sidecars(self, folder, job):
         saved = job.get("sidecars_before")
