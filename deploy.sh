@@ -195,6 +195,7 @@ echo ""
 echo "=== 2. 计算部署影响范围 ==="
 REMOTE_DIFF="$(remote_ssh \
     "echo '$NAS_PASS' | sudo -S -p '' rsync -a --delete --delete-delay --dry-run --out-format='%i|%n' \
+        --exclude '/docker-compose.yml' \
         --exclude '.env' --exclude '.env.local' --exclude 'cfg/configs.json' \
         --exclude 'db/' --exclude 'logs/' \
         '$NAS_STAGE/' '$NAS_DIR/'")"
@@ -297,6 +298,7 @@ echo ""
 echo "=== 3. 同步源码 -> 现役目录（保护运行数据） ==="
 remote_ssh \
     "echo '$NAS_PASS' | sudo -S -p '' mkdir -p '$NAS_DIR' && echo '$NAS_PASS' | sudo -S -p '' rsync -a --delete --delete-delay \
+        --exclude '/docker-compose.yml' \
         --exclude '.env' --exclude '.env.local' --exclude 'cfg/configs.json' \
         --exclude 'db/' --exclude 'logs/' \
         '$NAS_STAGE/' '$NAS_DIR/' && rm -rf '$NAS_STAGE'"
@@ -433,7 +435,11 @@ if [ "$READY" = "1" ] && [ "$SERVICES_UP" = "1" ] && [ -n "$OLD_IMAGE_IDS" ]; th
     remote_ssh "old_ids='$OLD_IMAGE_IDS'; \
         refs=\$(ids=\$(echo '$NAS_PASS' | sudo -S -p '' docker ps -aq); if [ -n \"\$ids\" ]; then echo '$NAS_PASS' | sudo -S -p '' docker inspect -f '{{.Image}}' \$ids; fi); \
         for id in \$old_ids; do \
-            if printf '%s\\n' \"\$refs\" | grep -Fxq \"\$id\"; then \
+            if ! tags=\$(echo '$NAS_PASS' | sudo -S -p '' docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' \"\$id\"); then \
+                echo \"保留镜像，无法核对标签 \$id\"; \
+            elif printf '%s\\n' \"\$tags\" | grep -q '^avgarden-rollback/'; then \
+                echo \"保留回滚镜像 \$id\"; \
+            elif printf '%s\\n' \"\$refs\" | grep -Fxq \"\$id\"; then \
                 echo \"保留仍被容器引用的镜像 \$id\"; \
             else \
                 echo '$NAS_PASS' | sudo -S -p '' docker image rm \"\$id\"; \

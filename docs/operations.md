@@ -70,9 +70,11 @@
 ## 部署后镜像清理
 
 - `deploy.sh` 会先对比临时目录和现役源码，Python/Worker 输入只构建 `worker`，Go/前端输入只构建 `server`，Compose 或未知运行时文件才重建两者；纯文档变化不重启容器。
+- Mac 部署的影响预览和正式同步均保留 NAS 现役 `docker-compose.yml`。Compose 配置由运维人员单独维护。
 - Docker 构建输出写入 NAS `/tmp` 临时日志，成功时只打印末尾摘要并删除日志，失败时保留日志并输出末尾内容；不要恢复持续传输完整 BuildKit 输出的做法。
 - 新容器必须先确认处于 `Up`，且版本、队列等关键接口健康，再清理被替换的旧镜像。
 - 清理前核对所有容器实际引用的 image ID，只删除未被引用的旧 `avgarden-server` / `avgarden-worker` 镜像。
+- 回滚镜像使用 `avgarden-rollback/<服务>:<批次>` 标签，`deploy.sh` 会保留带该前缀的旧镜像。标签检查失败时也保留镜像。
 - 不使用 `docker image prune -a` 等宽泛清理命令，不删除当前镜像、其它项目镜像或仍被容器引用的共享镜像；清理后再次检查容器和接口。
 
 
