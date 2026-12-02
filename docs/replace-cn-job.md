@@ -33,7 +33,9 @@
 
 命令使用库外备份，仍检查目标是否由 qB 或队列占用。直连开关可保持关闭，命令无需 CloudDrive2 凭据。成功或重复确认均输出 `rolled_back`。回滚按换版前登记恢复中文标记和来源记录。
 
-备份位于 `REPLACE_CN_DIRECT_WORKSPACE/<请求号>/original`（生产启用工作区为 `data2/.avgarden-direct115-live`；`data2/.avgarden-direct115-work` 保留作方案 A 回滚金库）。每成功换版一次占用一部原片的空间，直连作业不自动删除备份或 115 专用目录。启用初期暂不清理工作区备份与 115 专用目录，先观察一周后再由 Vigo 决定清理策略。由 NAS 维护人用 `df -h "$REPLACE_CN_DIRECT_WORKSPACE"` 检查所在卷，并用 `du -sh "$REPLACE_CN_DIRECT_WORKSPACE"` 核算累计占用。启用前及启用后定期核对空间，为下一部暂存正片和旧片备份预留容量；跨挂载点还要为媒体卷上的交换副本预留空间。Mac 部署脚本 `deploy.sh` 排除现役 `docker-compose.yml` 并保留 `avgarden-rollback/` 标签旧镜像，防止直连 Compose 配置被静默覆盖。
+新提交启用后，新建直连请求仅在事务中临时保存旧正片。安装目录回读 SHA-1/SHA-256、标记与来源均通过后进入 `cleaning`。先按本次回执中的 ID、路径、大小/可用 SHA-1 核实云端成员，再从叶到根调用 CloudDrive2 `DeleteFile`；只移除已确认空的自建目录。超时先核对先前记录的删除意图和远端实际结果。此方法为路径式 RPC，专用请求目录应始终由这一笔作业独占。程序不清空 115 回收站、不操作离线任务记录。随后删除本地请求工作区的 `cloud-folder.json` 和临时 `original`。目标、旁车、工作区、云目录或其他成员发生变化就停止，保留原片或仍在的事务副本，journal/log 给出阶段或错误。
+
+成功清理后 journal 的 `phase=installed`、`local_cleanup_complete=true`、`cloud_cleanup=done` 表示本次换版已提交，原片手动回滚入口会明确拒绝。旧版已创建的请求继续沿用原先的留存与回滚逻辑；生产路径 `data2/.avgarden-direct115-work` 的方案 A 备份及已有云目录不属于新请求。
 
 复制旧片备份、换版前校验原片与备份 SHA-256、跨挂载换版复制及换版后回读校验均按 24 MiB/s 限速，开始前及读写期间约每 15 秒复查 Server 健康。
 - 备份阶段健康探测失败时清理备份半成品，保留已校验的 `incoming.mp4`，下轮从 `downloaded` 复用暂存件继续。

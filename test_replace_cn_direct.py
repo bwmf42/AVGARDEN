@@ -75,6 +75,10 @@ class FakeCloudDrive:
     def children(self, path):
         return [entry for key, entry in self.entries.items() if key.rsplit("/", 1)[0] == path]
 
+    def delete(self, path):
+        assert not self.children(path)
+        del self.entries[path]
+
     def tasks(self, path):
         return self.rows
 
@@ -132,7 +136,7 @@ class DirectWorkflowTest(unittest.TestCase):
             mocked.start()
             self.addCleanup(mocked.stop)
 
-    def test_daily_scan_and_poll_complete_exact_request_without_deleting_original(self):
+    def test_daily_scan_and_poll_remove_verified_local_backup_and_retain_cloud_binding(self):
         with patch.object(chinese_forum, "ForumClient") as forum, \
                 patch.object(chinese_forum, "get_list_until", return_value=[{"id": CODE}]) as listing, \
                 patch.object(chinese_forum, "fetch_magnets_for_targets", return_value={CODE: {"magnet": MAGNET}}), \
@@ -151,7 +155,7 @@ class DirectWorkflowTest(unittest.TestCase):
         active = json.loads(self.journal.read_text())[CODE]
         self.assertEqual(active["phase"], "awaiting_receipt")
         evidence = json.loads((self.work / active["request_id"] / "cloud-folder.json").read_text())
-        self.assertEqual(evidence, {"folder": "101", "path": self.client.folder,
+        self.assertEqual(evidence, {"folder": "101", "parent_id": "100", "path": self.client.folder,
                                     "account": list(ACCOUNT), "info_hash": HASH})
         self.client.receipt(1)
         rc.poll_direct_115()
@@ -166,18 +170,17 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual(jobs[CODE]["phase"], "installed")
         self.assertEqual(self.original.read_bytes(), CONTENT)
         self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
-        self.assertEqual((self.work / active["request_id"] / "original").read_bytes(), b"old version")
+        self.assertFalse((self.work / active["request_id"]).exists())
         self.assertEqual(self.sidecar.read_bytes(), b"old sidecar")
-        self.assertTrue((self.original.parent / ".av_garden_chinese").is_file())
+        self.assertTrue(all((self.original.parent / name).is_file() for name in direct.SIDECARS))
+        self.assertTrue(jobs[CODE]["local_cleanup_complete"])
+        self.assertEqual(jobs[CODE]["cloud_folder"], evidence)
+        self.assertEqual(jobs[CODE]["cloud_cleanup"], "done")
+        self.assertIsNone(self.client.find(self.client.folder))
         self.assertFalse(rc.direct_115_jobs().admit_request(jobs))
-        transaction = rc.direct_115_jobs()
-        self.assertEqual(transaction.rollback(active["request_id"]), "rolled_back")
-        self.assertEqual(transaction.rollback(active["request_id"]), "rolled_back")
-        self.assertEqual(self.original.read_bytes(), b"old version")
-        self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
-        self.assertEqual(self.sidecar.read_bytes(), b"old sidecar")
-        for name in direct.SIDECARS:
-            self.assertFalse((self.original.parent / name).exists())
+        with self.assertRaisesRegex(Refused, "backup released"):
+            rc.direct_115_jobs().rollback(active["request_id"])
+        self.assertEqual(rc.direct_115_jobs().records()[CODE]["phase"], "installed")
 
     def start_fixture(self):
         jobs = rc.direct_115_jobs()
@@ -185,10 +188,151 @@ class DirectWorkflowTest(unittest.TestCase):
         self.client.receipt(2)
         return jobs, jobs.records()[CODE]["request_id"]
 
-    def install_fixture(self):
+    def install_legacy_fixture(self):
         jobs, key = self.start_fixture()
+        records = jobs.records()
+        del records[CODE]["cleanup_after_install"]
+        jobs.save(records)
         self.assertEqual(jobs.reconcile(lambda _: None), 0)
         return jobs, key
+
+    def test_cleanup_resumes_after_interrupted_unlink_and_after_rmdir(self):
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        unlink = Path.unlink
+        def fail_backup(path, *args, **kwargs):
+            if path == work / "original":
+                raise OSError("interrupted")
+            return unlink(path, *args, **kwargs)
+        with patch.object(cloud.os, "replace", side_effect=self._cross_mount_replace()), \
+                patch.object(Path, "unlink", fail_backup):
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        checkpoint = jobs.records()
+        self.assertEqual(checkpoint[CODE]["phase"], "cleaning")
+        self.assertTrue((work / "original").is_file())
+        self.assertFalse((work / "cloud-folder.json").exists())
+        self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        self.assertFalse(work.exists())
+        jobs.save(checkpoint)  # crash after rmdir and before final journal save
+        self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        self.assertTrue(jobs.records()[CODE]["local_cleanup_complete"])
+
+    def test_cleanup_preserves_backup_on_extra_entry_or_replaced_evidence(self):
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        extra = work / "unrelated"
+        extra.touch()
+        self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        backup = work / "original"
+        self.assertEqual(backup.read_bytes(), b"old version")
+        self.assertTrue(extra.exists())
+        extra.unlink()
+        evidence = work / "cloud-folder.json"
+        evidence.unlink()
+        evidence.symlink_to(self.original)
+        self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        self.assertTrue(evidence.is_symlink())
+        self.assertEqual(backup.read_bytes(), b"old version")
+
+    def test_changed_installed_bytes_on_cleanup_retry_preserve_backup(self):
+        jobs, key = self.start_fixture()
+        work = self.work / key
+        extra = work / "unrelated"
+        extra.touch()
+        self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        extra.unlink()
+        st = self.original.stat()
+        self.original.write_bytes(b"x" * st.st_size)
+        os.utime(self.original, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        self.assertEqual((work / "original").read_bytes(), b"old version")
+
+    def test_wrong_provenance_after_mark_blocks_cleanup(self):
+        jobs, key = self.start_fixture()
+        publish = jobs.mark_installed
+        def change_size(path, job):
+            publish(path, job)
+            record = path.parent / direct.PROVENANCE
+            row = json.loads(record.read_bytes())
+            row["chineseMain"]["size"] += 1
+            record.write_text(json.dumps(row))
+        jobs.mark_installed = change_size
+        self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        self.assertEqual(jobs.records()[CODE]["phase"], "blocked")
+        self.assertEqual((self.work / key / "original").read_bytes(), b"old version")
+
+    def test_cloud_cleanup_removes_bound_tree_bottom_up_and_preserves_sibling(self):
+        jobs, key = self.start_fixture()
+        root = self.client.folder
+        video = self.client.entries.pop(root + "/" + CODE + "-C.mp4")
+        nested = root + "/collection"
+        self.client.entries[nested] = Entry("201", "collection", nested, 0, ACCOUNT, True, "")
+        target = nested + "/" + video.name
+        self.client.entries[target] = Entry(video.id, video.name, target, video.size, ACCOUNT, False, video.sha1)
+        extra = nested + "/readme.txt"
+        self.client.entries[extra] = Entry("202", "readme.txt", extra, 4, ACCOUNT, False, "")
+        sibling = PARENT + "/unrelated"
+        self.client.entries[sibling] = Entry("203", "unrelated", sibling, 0, ACCOUNT, True, "")
+        self.client.rows = [Fields(number(2, video.size + 4) + number(4, 2) + text_field(5, HASH)
+                                   + text_field(6, "201") + text_field(8, "101"))]
+        with patch.object(self.client, "delete", wraps=self.client.delete) as deleted:
+            self.assertEqual(jobs.reconcile(lambda _: None), 0)
+        paths = [call.args[0] for call in deleted.call_args_list]
+        self.assertEqual(set(paths[:2]), {target, extra})
+        self.assertEqual(paths[2:], [nested, root])
+        self.assertIsNotNone(self.client.find(sibling))
+        self.assertTrue(self.client.rows)  # removing the offline task was never requested
+        self.assertFalse((self.work / key).exists())
+
+    def test_cloud_cleanup_blocks_mismatched_tree_folder_account_and_task(self):
+        jobs, key = self.start_fixture()
+        root, original_find = self.client.folder, self.client.find
+        with patch.object(jobs.provider, "cleanup", side_effect=Refused("pause")):
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        foreign = Entry("301", "foreign", root + "/foreign", 2, ACCOUNT, False, "")
+        self.client.entries[foreign.path] = foreign
+        with patch.object(self.client, "delete", wraps=self.client.delete) as deleted:
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+            del self.client.entries[foreign.path]
+            for location, replacement in (
+                (PARENT, Entry("other", "replacement", PARENT, 0, ACCOUNT, True, "")),
+                (root, Entry("other", root.split("/")[-1], root, 0, ACCOUNT, True, "")),
+                (root, Entry("101", root.split("/")[-1], root, 0, ("115open","foreign"), True, "")),
+                (root, Entry("101", root.split("/")[-1], PARENT + "/different", 0, ACCOUNT, True, "")),
+            ):
+                with self.subTest(location=location), patch.object(self.client, "find",
+                        side_effect=lambda path: replacement if path == location else original_find(path)):
+                    self.assertEqual(jobs.reconcile(lambda _: None), 1)
+            self.client.rows = []
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+            deleted.assert_not_called()
+        self.assertEqual((self.work / key / "original").read_bytes(), b"old version")
+
+    def test_cloud_ambiguous_delete_resumes_only_for_persisted_intent(self):
+        jobs, key = self.start_fixture()
+        removed = []
+        real_delete = self.client.delete
+        def lost_reply(path):
+            removed.append(path)
+            real_delete(path)
+            raise Refused("reply lost")
+        with patch.object(self.client, "delete", side_effect=lost_reply):
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        self.assertTrue((self.work / key / "original").is_file())
+        self.assertEqual(len(removed), 1)
+        with patch.object(self.client, "delete", wraps=real_delete) as deleted:
+            self.assertEqual(jobs.reconcile(lambda _: None), 0)
+            deleted.assert_called_once_with(self.client.folder)
+        self.assertFalse((self.work / key).exists())
+
+    def test_cloud_delete_permission_failure_preserves_evidence_and_original(self):
+        jobs, key = self.start_fixture()
+        with patch.object(self.client, "delete", side_effect=Refused("permission denied")):
+            self.assertEqual(jobs.reconcile(lambda _: None), 1)
+        self.assertIsNotNone(self.client.find(self.client.folder))
+        self.assertTrue((self.work / key / "cloud-folder.json").is_file())
+        self.assertEqual((self.work / key / "original").read_bytes(), b"old version")
+        self.assertEqual(jobs.records()[CODE]["phase"], "cleaning")
 
     def test_daily_maintenance_runs_even_when_no_candidate_or_adapter_is_missing(self):
         self.original.unlink()
@@ -203,7 +347,7 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual(refill.call_count, 2)
 
     def test_rollback_command_works_without_cloud_configuration_and_checks_workflow(self):
-        jobs, key = self.install_fixture()
+        jobs, key = self.install_legacy_fixture()
         with patch.dict(os.environ, {"REPLACE_CN_DIRECT_115": "0", "REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE": ""}), \
                 patch.object(clouddrive, "CloudDriveClient") as client, redirect_stdout(io.StringIO()) as output:
             with self.assertRaisesRegex(ValueError, "require separately authorized restoration"):
@@ -303,7 +447,7 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual(installed["phase"], "installed")
         self.assertEqual(installed["backup_sha256"], hashlib.sha256(original).hexdigest())
         self.assertEqual(installed["installed_sha1"], hashlib.sha1(CONTENT).hexdigest())
-        self.assertEqual((work / "original").read_bytes(), original)
+        self.assertFalse(work.exists())
         self.assertEqual(self.original.read_bytes(), CONTENT)
         self.assertEqual(self.original.stat().st_mtime_ns, self.old_time)
 
@@ -322,6 +466,10 @@ class DirectWorkflowTest(unittest.TestCase):
         new_bytes = b"n" * (2 * 1024 * 1024)
         jobs = rc.direct_115_jobs()
         self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        # Jobs admitted by the previous version retain their manual rollback behavior.
+        records = jobs.records()
+        del records[CODE]["cleanup_after_install"]
+        jobs.save(records)
         key = jobs.records()[CODE]["request_id"]
         work = self.work / key
         slot = self.original.with_name(f"._avgarden-{key}-local_install.part")
@@ -613,7 +761,7 @@ class DirectWorkflowTest(unittest.TestCase):
             path.chmod(0o640)
             os.utime(path, ns=(1700000000000000000, 1700000000000000000))
         original = {name: direct.snapshot_sidecar(folder / name) for name in direct.SIDECARS}
-        jobs, key = self.install_fixture()
+        jobs, key = self.install_legacy_fixture()
         restore = direct.restore_sidecar
 
         def interrupt(path, saved):
@@ -632,7 +780,7 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual({name: direct.snapshot_sidecar(folder / name) for name in direct.SIDECARS}, original)
 
     def test_rollback_refuses_changed_sidecar_before_touching_video(self):
-        jobs, key = self.install_fixture()
+        jobs, key = self.install_legacy_fixture()
         marker = self.original.parent / direct.MARKER
         marker.write_bytes(b'{"request_id":"different"}')
         with self.assertRaisesRegex(Refused, "replacement sidecar changed"):
@@ -641,7 +789,7 @@ class DirectWorkflowTest(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b'{"request_id":"different"}')
 
     def test_legacy_rollback_removes_only_sidecars_owned_by_job(self):
-        jobs, key = self.install_fixture()
+        jobs, key = self.install_legacy_fixture()
         records = jobs.records()
         records[CODE].pop("sidecars_before")
         jobs.save(records)
@@ -731,7 +879,7 @@ class DirectWorkflowTest(unittest.TestCase):
             expected_folder = f"{CHINESE_PARENT}/replace-{active['request_id']}"
             self.assertEqual(cn_client.submitted, [(MAGNET, expected_folder)])
             evidence = json.loads((self.work / active["request_id"] / "cloud-folder.json").read_text(encoding="utf-8"))
-            self.assertEqual(evidence, {"folder": "101", "path": expected_folder,
+            self.assertEqual(evidence, {"folder": "101", "parent_id": "3574925522758534917", "path": expected_folder,
                                         "account": list(ACCOUNT), "info_hash": HASH})
             cn_client.receipt(2)
             rc.poll_direct_115()
@@ -1083,6 +1231,17 @@ class DirectTransportTest(unittest.TestCase):
         with patch.object(curl_cffi, "Curl", side_effect=FakeCurl):
             result = action()
         return result, recorded
+
+    def test_clouddrive_delete_uses_only_normal_single_path_rpc(self):
+        import curl_cffi
+        client = clouddrive.CloudDriveClient("http://127.0.0.1:19798", "fixture")
+        path = CHINESE_PARENT + "/replace-" + "a" * 32 + "/member.mp4"
+        _, sent = self._run_stubbed_rpc(lambda: client.delete(path), response_body=grpc_frame(number(1, 1)))
+        self.assertTrue(sent[curl_cffi.CurlOpt.URL].endswith("/DeleteFile"))
+        self.assertEqual(sent[curl_cffi.CurlOpt.POSTFIELDS], grpc_frame(text_field(1, path)))
+        for payload in (number(1, 0), number(1, 1) + text_field(2, "rejected")):
+            with self.assertRaisesRegex(Refused, "deletion unconfirmed"):
+                self._run_stubbed_rpc(lambda: client.delete(path), response_body=grpc_frame(payload))
 
     def test_clouddrive_add_offline_wire_format_utf8_and_failures_without_credential_leak(self):
         import curl_cffi

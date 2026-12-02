@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -87,13 +88,28 @@ class DirectReplacements(CloudReplacements):
 
     def describe_request(self, job, magnet):
         job["workflow"] = WORKFLOW
+        job["cleanup_after_install"] = True
 
     def workspace_for(self, job):
         require(self.workspace is None or Path(job["workspace"]) == self.workspace,
                 "recorded direct 115 workspace differs from configuration")
         return super().workspace_for(job)
 
-    def finish_download(self, jobs, job, stage, original_info):
+    def finish_download(self, jobs, job, stage, original_info, receipt):
+        if job.get("cleanup_after_install"):
+            remote_path, evidence = self.provider.paths(job["request_id"])
+            binding = json.loads(read_regular(evidence, 65536))
+            require(binding["path"] == remote_path and binding["info_hash"] == job["info_hash"]
+                    and job["task_id"] == f"{binding['folder']}:{job['info_hash']}",
+                    "request folder evidence differs from the verified receipt")
+            job["cloud_folder"] = binding
+            remaining = {item.path: [item.file_id, item.size, item.sha1] for item in receipt.files}
+            remaining.update({rel: [folder_id, None, ""] for rel, folder_id in receipt.directories})
+            (job["cloud_root_member_id"],) = [v[0] for rel, v in remaining.items() if "/" not in rel]
+            job["cloud_member_count"] = len(remaining)
+            remaining[""] = [binding["folder"], None, ""]
+            job["cloud_remaining"] = remaining
+            job["evidence_signature"] = signature(evidence)
         os.utime(stage, ns=(original_info.st_atime_ns, original_info.st_mtime_ns))
         sync_file(stage)
         sync_dir(stage.parent)
@@ -190,6 +206,8 @@ class DirectReplacements(CloudReplacements):
     def advance(self, jobs, job):
         if job.get("workflow") != WORKFLOW:
             return
+        if job["phase"] == "cleaning":
+            return self.clean_installed(jobs, job, recheck_digest=True)
         if job["phase"] not in ("awaiting_receipt", "downloaded"):
             return super().advance(jobs, job)
         today = datetime.now().date()
@@ -253,7 +271,78 @@ class DirectReplacements(CloudReplacements):
                 sync_dir(path.parent)
             else:
                 self.mark_installed(path, job)
-        return super().exchange_finished(jobs, job, restore)
+        if restore or not job.get("cleanup_after_install"):
+            return super().exchange_finished(jobs, job, restore)
+        try:
+            self.check_installed_sidecars(path, job)
+        except Refused as exc:
+            job.update(phase="blocked", blocked_reason=str(exc), blocked_at=datetime.now(timezone.utc).isoformat())
+            self.save(jobs)
+            raise
+        # Record the verified install before deleting either piece of recovery evidence.
+        job.update(phase="cleaning", installed_at=datetime.now(timezone.utc).isoformat())
+        self.save(jobs)
+        self.clean_installed(jobs, job, recheck_digest=False)
+
+    def check_installed_sidecars(self, path, job):
+        current = snapshot_sidecar(path.parent / PROVENANCE)
+        require(belongs_to_job(MARKER, snapshot_sidecar(path.parent / MARKER), job)
+                and belongs_to_job(PROVENANCE, current, job), "installed replacement sidecars differ")
+        main = json.loads(bytes.fromhex(current["data"]))["chineseMain"]
+        require(main.get("videoId") == job["code"] and main.get("size") == job["file"]["size"]
+                and main.get("source") == "forum-103" and main.get("transport") == "115"
+                and main.get("cloudFilePath") == job["file"]["path"], "installed media provenance differs")
+
+    def clean_installed(self, jobs, job, *, recheck_digest):
+        path = self.destination(job)
+        expected = job.get("local_install", job["staged"])
+        self.guard(job["code"], job["folder"])
+        require(signature(path) == expected and access_identity(path) == job["access"],
+                "installed file changed before cleanup")
+        if recheck_digest:
+            actual = self.paced_digests(path, ("sha256",), expected, reason="installed file changed during cleanup")
+            require(actual["sha256"] == job["received_sha256"], "installed file checksum changed before cleanup")
+        self.check_installed_sidecars(path, job)
+        # A crash can leave either known file, an empty directory, or no directory.
+        # Missing files are acceptable only after the durable cleaning checkpoint.
+        work = self.workspace_for({k: v for k, v in job.items() if k != "work_identity"})
+        if os.path.lexists(work):
+            self.workspace_for(job)
+            work_stat = work.lstat()
+            require(work_stat.st_uid == os.geteuid() and not work_stat.st_mode & 0o077,
+                    "direct request workspace no longer private")
+            files = {"original": job["backup"], "cloud-folder.json": job["evidence_signature"]}
+            require(set(os.listdir(work)) <= files.keys(), "unexpected entry in direct workspace")
+            for name, recorded in files.items():
+                candidate = work / name
+                if os.path.lexists(candidate):
+                    require(signature(candidate) == recorded and candidate.lstat().st_nlink == 1,
+                            "direct workspace file identity changed")
+                    if name == "cloud-folder.json":
+                        require(json.loads(read_regular(candidate, 65536)) == job["cloud_folder"],
+                                "direct request folder evidence changed")
+            if job.get("cloud_cleanup") != "done":
+                self.provider.cleanup(job, lambda: self.save(jobs))
+            self.workspace_for(job)
+            self.guard(job["code"], job["folder"])
+            require(signature(path) == expected, "installed file changed during cloud cleanup")
+            self.check_installed_sidecars(path, job)
+            # Remove the backup last, after validating the complete directory.
+            for name in ("cloud-folder.json", "original"):
+                candidate = work / name
+                if os.path.lexists(candidate):
+                    require(signature(candidate) == files[name] and signature(path) == expected,
+                            "replacement identity changed before unlink")
+                    candidate.unlink()
+                    sync_dir(work)
+            work.rmdir()
+        require(job.get("cloud_cleanup") == "done", "workspace disappeared before confirmed cloud cleanup")
+        sync_dir(work.parent)
+        job.pop("sidecars_before", None)
+        job.update(phase="installed", local_cleanup_complete=True)
+        self.save(jobs)
+        logging.getLogger(__name__).info("115 %s %s installed; confirmed deletion of cloud folder %s",
+                                           job["code"], job["request_id"], job["cloud_folder"]["folder"])
 
     def rollback(self, request_id):
         super().rollback(request_id, workflow=WORKFLOW)

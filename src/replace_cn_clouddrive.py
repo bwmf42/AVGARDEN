@@ -227,6 +227,10 @@ class CloudDriveClient:
         require(result.one(1, 0) == 1 and not result.text(2), "CloudDrive2 could not reserve the 115 folder")
         return row.message(1).text(1)
 
+    def delete(self, path):
+        result = self.unary("DeleteFile", text_field(1, path))
+        require(result.one(1, 0) == 1 and not result.text(2), "CloudDrive2 deletion unconfirmed")
+
     def add_offline(self, magnet, path):
         require(isinstance(magnet, str) and magnet.lower().startswith("magnet:?")
                 and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in magnet),
@@ -328,7 +332,7 @@ class Direct115Provider:
         folder.verify(path, parent.account)
         require(not self.client.children(path) and not self.client.tasks(path), "115 request folder not empty")
         require(not evidence.exists(), "115 request folder already exists")
-        atomic_write_json(str(evidence), {"folder": folder.id, "path": path, "account": list(parent.account),
+        atomic_write_json(str(evidence), {"folder": folder.id, "parent_id": parent.id, "path": path, "account": list(parent.account),
                                          "info_hash": info_hash})
         sync_dir(evidence.parent)
         self.client.add_offline(magnet, path)
@@ -360,25 +364,113 @@ class Direct115Provider:
         state = states[remote_status]
         # The private folder and info hash are stable even before 115 assigns its downloaded file ID.
         task_id = f"{folder.id}:{info_hash}"
-        files = self.manifest(path, account, task) if state == "complete" else ()
-        return Receipt(key, info_hash, task_id, state, files)
+        files, directories = (), ()
+        if state == "complete":
+            members = self.members(path, account, folder.id)
+            roots = [rel for rel in members if "/" not in rel]
+            require(len(roots) == 1 and members[roots[0]][0] == task.text(6), "115 completed root not confirmed")
+            files = tuple(CloudFile(fid, rel, size, sha1=sha1) for rel, (fid, size, sha1) in sorted(members.items())
+                          if size is not None)
+            directories = tuple((rel, fid) for rel, (fid, size, _) in sorted(members.items()) if size is None)
+            require(files and sum(item.size for item in files) == task.one(2, 0), "115 completed manifest size changed")
+        return Receipt(key, info_hash, task_id, state, files, directories)
 
-    def manifest(self, path, account, task):
-        pending = [(path, item) for item in self.client.children(path)]
-        require(len(pending) == 1 and pending[0][1].id == task.text(6), "115 completed root not confirmed")
-        files, seen = [], {task.text(8)}
+    def members(self, root, account, root_id):
+        pending = [(root, item) for item in self.client.children(root)]
+        members, seen, names = {}, {root_id}, set()
         while pending:
             parent, item = pending.pop()
             require(item.name not in ("", ".", "..") and "/" not in item.name and "\\" not in item.name
-                    and item.id not in seen and len(seen) < 1000, "ambiguous 115 member identity")
+                    and all(ord(c) >= 32 and ord(c) != 127 for c in item.name)
+                    and item.id and item.id not in seen and len(seen) < 1000, "ambiguous 115 member identity")
             item.verify(parent + "/" + item.name, account)
             seen.add(item.id)
+            rel = item.path[len(root) + 1:]
+            require(rel.casefold() not in names, "ambiguous 115 member path")
+            names.add(rel.casefold())
+            members[rel] = [item.id, None if item.is_directory else item.size, "" if item.is_directory else item.sha1]
             if item.is_directory:
                 pending.extend((item.path, child) for child in self.client.children(item.path))
+        return members
+
+    def cleanup(self, job, checkpoint):
+        root, _ = self.paths(job["request_id"])
+        binding = job["cloud_folder"]
+        account = tuple(binding["account"])
+        require(root == binding["path"] and binding["info_hash"] == job["info_hash"]
+                and job["task_id"] == binding["folder"] + ":" + job["info_hash"], "115 cleanup binding changed")
+        parent = self.client.find(self.parent)
+        require(parent and parent.is_directory and parent.id == binding["parent_id"], "115 cleanup parent changed")
+        parent.verify(self.parent, account)
+        root_identity = [binding["folder"], None, ""]
+        remaining = job["cloud_remaining"]
+        require(not remaining or remaining.get("") == root_identity, "115 cleanup root evidence missing")
+        folder = self.client.find(root)
+        actual = {}
+        if folder is not None:
+            require(folder.is_directory and folder.id == binding["folder"], "115 cleanup folder changed")
+            folder.verify(root, account)
+            actual = self.members(root, account, folder.id)
+            actual[""] = root_identity
+        intent = job.get("cloud_deleting")
+        if folder is not None:
+            self.check_cleanup_task(job, root, allow_absent=(intent is not None or
+                                    len(remaining) <= job["cloud_member_count"]))
+        # Only the object of a durable in-flight delete may already be absent.
+        if intent in remaining and intent not in actual:
+            require(actual == {p: v for p, v in remaining.items() if p != intent},
+                    "115 cleanup contents changed")
+            self.confirm_absent(root if not intent else root + "/" + intent)
+            del remaining[intent]
+            del job["cloud_deleting"]
+            checkpoint()
+        require(actual == remaining, "115 cleanup contents changed")
+        for rel in sorted(remaining, key=lambda r: (r.count("/") + 1 if r else 0, r), reverse=True):
+            item_id, size, sha1 = remaining[rel]
+            path = root + "/" + rel if rel else root
+            # CloudDrive2 deletes by path. Check the enclosing request and the exact object immediately beforehand.
+            container = self.client.find(root)
+            require(container and container.is_directory and container.id == binding["folder"],
+                    "115 cleanup folder changed")
+            container.verify(root, account)
+            entry = self.client.find(path)
+            require(entry and entry.id == item_id and entry.is_directory == (size is None),
+                    "115 cleanup object changed")
+            entry.verify(path, account)
+            if entry.is_directory:
+                if not rel:
+                    self.check_cleanup_task(job, root, allow_absent=True)
+                require(not self.client.children(path), "115 cleanup directory contains additional objects")
             else:
-                files.append(CloudFile(item.id, item.path[len(path) + 1:], item.size, sha1=item.sha1))
-        require(files and sum(item.size for item in files) == task.one(2, 0), "115 completed manifest size changed")
-        return tuple(sorted(files, key=lambda item: item.path))
+                require(entry.size == size and entry.sha1 == sha1, "115 cleanup file changed")
+            job["cloud_deleting"] = rel
+            checkpoint()
+            self.client.delete(path)
+            self.confirm_absent(path)
+            del remaining[rel]
+            del job["cloud_deleting"]
+            checkpoint()
+        job["cloud_cleanup"] = "done"
+        checkpoint()
+
+    def check_cleanup_task(self, job, root, *, allow_absent):
+        rows = self.client.tasks(root)
+        if allow_absent and not rows:
+            return
+        require(len(rows) == 1, "115 cleanup task changed")
+        task = rows[0]
+        hashes = [task.text(5).lower()] if task.text(5) else []
+        if task.text(3):
+            hashes.append(magnet_info_hash(task.text(3)))
+        require(hashes and all(h == job["info_hash"] for h in hashes)
+                and task.text(6) == job["cloud_root_member_id"] and task.text(8) == job["cloud_folder"]["folder"]
+                and task.one(4, 0) == 2, "115 cleanup task binding changed")
+
+    def confirm_absent(self, path):
+        require(self.client.find(path) is None and
+                not any(item.name.casefold() == posixpath.basename(path).casefold()
+                        for item in self.client.children(posixpath.dirname(path))),
+                "115 deletion not confirmed")
 
     @contextmanager
     def open_file(self, receipt, item):

@@ -45,6 +45,7 @@ class Receipt:
     task_id: str
     state: str
     files: Tuple[CloudFile, ...] = ()
+    directories: tuple = ()
 
 
 class ReplacementProvider(Protocol):
@@ -522,10 +523,10 @@ class CloudReplacements:
         with self.provider.open_file(receipt, item) as stream:
             new_hash = receive(stream, stage, item.size, item.sha256, item.sha1)
         job["received_sha256"] = new_hash
-        self.finish_download(jobs, job, stage, original_info)
+        self.finish_download(jobs, job, stage, original_info, receipt)
         return True
 
-    def finish_download(self, jobs, job, stage, original_info):
+    def finish_download(self, jobs, job, stage, original_info, receipt):
         self.validate_download(job, stage)
 
     def validate_download(self, job, stage):
@@ -696,6 +697,8 @@ class CloudReplacements:
             require(len(matches) == 1, "unknown replacement request")
             job = matches[0]
             require(workflow is None or job.get("workflow") == workflow, "replacement workflow mismatch")
+            require(not job.get("local_cleanup_complete") and job["phase"] != "cleaning",
+                    "verified installation committed; rollback backup released")
             if job["phase"] == "rolled_back":
                 path = self.destination(job)
                 require(signature(path) == job.get("local_restore", job["backup"])
