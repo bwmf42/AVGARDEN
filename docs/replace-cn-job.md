@@ -6,18 +6,18 @@
 
 直连只替换每日中文换版的新下载渠道。每日扫描前继续合并已登记的 qB 中文任务并补齐 Weekly 缺失元数据，Weekly 磁链仍按原规则更新。处理已有 qB 任务时关闭全库清扫，普通 qB 下载保持原有行为。直连模式与 `replace-cn.owner` 独立作业标记互斥。
 
-启用前需单独批准配置和切换，核对旧在途请求并明确处置。新流程沿用现有 115 提交配置，以及状态目录中的 `chinese_115_jobs.json`。旧记录仍保留番号占用，直连模式只推进自身创建的记录。提供以下 Worker 参数。
+启用前需单独批准配置和切换，核对旧在途请求并明确处置。直连提交、回执查询和取件全部通过 CloudDrive2 gRPC 完成，不再读取或依赖 A/GARDEN 自己的 115 Cookie（`/db/p115_config.json`）；状态仍沿用状态目录中的 `chinese_115_jobs.json`。旧记录仍保留番号占用，直连模式只推进自身创建的记录。提供以下 Worker 参数。
 
 | 参数 | 用途 |
 |---|---|
 | `REPLACE_CN_DIRECT_CLOUDDRIVE_URL` | CloudDrive2 HTTP(S) 地址和端口 |
-| `REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE` | Worker 可读的单行令牌文件（如 `/home/.avgarden-direct115-secret/token`，`0:0`、`0400`），必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；限专用目录的列目录、读文件、新建子目录、查询离线任务权限 |
-| `REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER` | CloudDrive2 上已存在的专用 115 目录，如 `/115open/中文换版`。115 提交配置必须指向相同账户 |
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_TOKEN_FILE` | Worker 可读的单行令牌文件（如 `/home/.avgarden-direct115-secret/token`，`0:0`、`0400`），必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；限专用目录的列目录、读文件、新建子目录、添加离线下载（`allow_add_offline_download`）、查询离线任务权限（无需删除/修改离线任务权限） |
+| `REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER` | CloudDrive2 上已存在的专用 115 目录，如 `/115open/中文换版`（须归属 `115`/`115open` 挂载且支持离线下载与离线任务管理） |
 | `REPLACE_CN_DIRECT_WORKSPACE` | Worker 私有的库外工作目录，归 Worker 用户所有（`0:0`），模式 `0700`，必须位于 `owner-keeper` 挂载根（`docker/AVGARDEN`）之外；生产启用路径为 `data2/.avgarden-direct115-live`（`data2/.avgarden-direct115-work` 保留作方案 A 回滚金库） |
 | `REPLACE_CN_HEALTH_URL` | 直连 Worker 的 Server 健康地址，默认 `http://server:31471/api/version`。Server 使用其他容器服务名时填写 Worker 可达地址 |
 | `REPLACE_CN_HEALTH_TIMEOUT` | 单次探测超时秒数，必须为正整数，默认 10 秒 |
 
-每笔提交在专用目录中新建独立子目录，核对 CloudDrive2 和 115 的目录 ID 后提交一次确切磁链。收到完成回执后核对任务、目录、正片番号、字节数和 SHA-1。直连取件限速 24 MiB/s，打开下载前探测 Server，读取期间每隔约 15 秒串行复查。超时或返回非 200 时关闭当前传输、清理未完成的库外文件，保留原请求供下次轮询重试。每次探测只发一个请求，下载不在当前轮询内重试。
+每笔提交先核对专用目录存在且支持离线下载与管理，在其中新建独立空子目录并落盘目录绑定后，通过 CloudDrive2 `AddOfflineFiles` 单次提交确切磁链（不自动重试）。收到完成回执后核对任务、目录、正片番号、字节数和 SHA-1。直连取件限速 24 MiB/s，打开下载前探测 Server，读取期间每隔约 15 秒串行复查。超时或返回非 200 时关闭当前传输、清理未完成的库外文件，保留原请求供下次轮询重试。每次探测只发一个请求，下载不在当前轮询内重试。
 
 换版前用 `ffprobe` 确认首个视频流，保留原片路径及时间，写中文标记和来源记录。已有标记和来源记录的属主、属组必须匹配 Worker 恢复时的身份，否则在换版前拒绝。同号多目录候选留待处理。
 

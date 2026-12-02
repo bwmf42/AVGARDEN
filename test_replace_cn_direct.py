@@ -22,7 +22,7 @@ from src import p115_offline
 from src import replace_cn_cloud as cloud
 from src.replace_cn_cloud import CloudFile, Receipt, Refused, receive, signature
 from src import replace_cn_clouddrive as clouddrive
-from src.replace_cn_clouddrive import Direct115Provider, Entry, Fields, grpc_frames, text_field, varint
+from src.replace_cn_clouddrive import Direct115Provider, Entry, Fields, grpc_frames, text_field, varint, varint_field
 from src import replace_cn_direct as direct
 from src.weekly import chinese_forum
 
@@ -31,27 +31,46 @@ CODE = "DEMO-036"
 HASH = "1" * 40
 MAGNET = "magnet:?xt=urn:btih:" + HASH
 PARENT = "/115open/replacement"
+CHINESE_PARENT = "/115open/中文换版"
 ACCOUNT = ("115open", "test")
 CONTENT = b"test MP4 fixture"
 
 
 def number(number, value):
-    return varint(number << 3) + varint(value)
+    return varint_field(number, value)
+
+
+def message_field(field_number, payload):
+    return varint(field_number << 3 | 2) + varint(len(payload)) + payload
+
+
+def grpc_frame(payload):
+    return b"\0" + len(payload).to_bytes(4, "big") + payload
 
 
 class FakeCloudDrive:
-    def __init__(self):
-        self.entries, self.rows = {}, []
-        self.entries[PARENT] = Entry("100", "replacement", PARENT, 0, ACCOUNT, True, "")
+    def __init__(self, parent=PARENT, parent_id="100"):
+        self.parent = parent
+        self.entries, self.rows, self.submitted = {}, [], []
+        self.entries[parent] = Entry(parent_id, parent.rsplit("/", 1)[1], parent, 0, ACCOUNT, True, "", True, True)
         self.folder = ""
+        self.submit_error = None
+        self.create_error = None
 
     def find(self, path):
         return self.entries.get(path)
 
     def create(self, parent, name):
+        if self.create_error is not None:
+            raise self.create_error
         self.folder = parent + "/" + name
-        self.entries[self.folder] = Entry("101", name, self.folder, 0, ACCOUNT, True, "")
+        self.entries[self.folder] = Entry("101", name, self.folder, 0, ACCOUNT, True, "", True, True)
         return "101"
+
+    def add_offline(self, magnet, path):
+        self.submitted.append((magnet, path))
+        if self.submit_error is not None:
+            raise self.submit_error
 
     def children(self, path):
         return [entry for key, entry in self.entries.items() if key.rsplit("/", 1)[0] == path]
@@ -105,14 +124,16 @@ class DirectWorkflowTest(unittest.TestCase):
             patch.object(rc, "avid_exists_in_system", return_value=(False, None, "")),
             patch.object(rc, "log_write"), patch.object(rc, "is_promo_video", return_value=False),
             patch.object(rc, "validate_video_file", return_value=True),
-            patch.object(p115_offline, "load_config", return_value={"enabled": True, "cookies": "fixture"}),
+            patch.object(p115_offline, "load_config",
+                         side_effect=AssertionError("direct 115 must not read A/GARDEN 115 config")),
+            patch.object(p115_offline, "submit_magnet",
+                         side_effect=AssertionError("direct 115 must not use A/GARDEN 115 cookie")),
         ):
             mocked.start()
             self.addCleanup(mocked.stop)
 
     def test_daily_scan_and_poll_complete_exact_request_without_deleting_original(self):
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})) as submit, \
-                patch.object(chinese_forum, "ForumClient") as forum, \
+        with patch.object(chinese_forum, "ForumClient") as forum, \
                 patch.object(chinese_forum, "get_list_until", return_value=[{"id": CODE}]) as listing, \
                 patch.object(chinese_forum, "fetch_magnets_for_targets", return_value={CODE: {"magnet": MAGNET}}), \
                 patch.object(rc, "merge_completed_chinese") as legacy, \
@@ -125,12 +146,13 @@ class DirectWorkflowTest(unittest.TestCase):
             legacy.assert_called_once_with(sweep=False)
             refill.assert_called_once_with()
             update_weekly.assert_called_once_with(CODE, MAGNET)
-        submit.assert_called_once()
-        self.assertEqual(submit.call_args.args, (MAGNET,))
-        self.assertEqual(submit.call_args.kwargs["expected_dir_id"], 101)
-        self.assertEqual(submit.call_args.kwargs["save_path"], self.client.folder[len("/115open"):])
+        self.assertEqual(self.client.submitted, [(MAGNET, self.client.folder)])
+        self.assertTrue(self.client.folder.startswith(PARENT + "/replace-"))
         active = json.loads(self.journal.read_text())[CODE]
         self.assertEqual(active["phase"], "awaiting_receipt")
+        evidence = json.loads((self.work / active["request_id"] / "cloud-folder.json").read_text())
+        self.assertEqual(evidence, {"folder": "101", "path": self.client.folder,
+                                    "account": list(ACCOUNT), "info_hash": HASH})
         self.client.receipt(1)
         rc.poll_direct_115()
         self.assertEqual(self.original.read_bytes(), b"old version")
@@ -159,8 +181,7 @@ class DirectWorkflowTest(unittest.TestCase):
 
     def start_fixture(self):
         jobs = rc.direct_115_jobs()
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
         self.client.receipt(2)
         return jobs, jobs.records()[CODE]["request_id"]
 
@@ -300,8 +321,7 @@ class DirectWorkflowTest(unittest.TestCase):
         old_bytes = b"old version"
         new_bytes = b"n" * (2 * 1024 * 1024)
         jobs = rc.direct_115_jobs()
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
         key = jobs.records()[CODE]["request_id"]
         work = self.work / key
         slot = self.original.with_name(f"._avgarden-{key}-local_install.part")
@@ -506,8 +526,7 @@ class DirectWorkflowTest(unittest.TestCase):
     def test_verify_installed_health_pause_retries_without_rollback_or_redownload(self):
         new_bytes = b"v" * (2 * 1024 * 1024)
         jobs = rc.direct_115_jobs()
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
         key = jobs.records()[CODE]["request_id"]
         work = self.work / key
         self.client.receipt(2, content=new_bytes)
@@ -577,8 +596,7 @@ class DirectWorkflowTest(unittest.TestCase):
         content = video.read_bytes()
         with patch.object(rc, "validate_video_file", wraps=self.validate_video_file) as validate, \
                 patch("src.replace_cn_cloud.verify_full_decode") as decode, \
-                patch.object(self.client, "open_file", side_effect=lambda *_: io.BytesIO(content)), \
-                patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
+                patch.object(self.client, "open_file", side_effect=lambda *_: io.BytesIO(content)):
             jobs = rc.direct_115_jobs()
             self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
             self.client.receipt(2, content=content)
@@ -636,8 +654,7 @@ class DirectWorkflowTest(unittest.TestCase):
     def test_wrong_hash_and_changed_bytes_never_exchange(self):
         jobs = rc.direct_115_jobs()
         before = str(self.original), signature(self.original)
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            self.assertTrue(jobs.start(CODE, CODE, MAGNET, before))
+        self.assertTrue(jobs.start(CODE, CODE, MAGNET, before))
         self.client.receipt(2, info_hash="2" * 40)
         self.assertEqual(jobs.reconcile(lambda _: None), 1)
         self.client.receipt(2, content=b"wrong file data!")
@@ -648,11 +665,11 @@ class DirectWorkflowTest(unittest.TestCase):
     def test_ambiguous_submit_is_never_retried_and_preserves_old_record(self):
         jobs = rc.direct_115_jobs()
         before = str(self.original), signature(self.original)
-        with patch.object(p115_offline, "submit_magnet", return_value=(False, "", {})) as submit:
-            with self.assertRaisesRegex(Refused, "submission unconfirmed"):
-                jobs.start(CODE, CODE, MAGNET, before)
-            self.assertFalse(jobs.start(CODE, CODE, MAGNET, before))
-        submit.assert_called_once()
+        self.client.submit_error = Refused("CloudDrive2 115 submission unconfirmed")
+        with self.assertRaisesRegex(Refused, "submission unconfirmed"):
+            jobs.start(CODE, CODE, MAGNET, before)
+        self.assertFalse(jobs.start(CODE, CODE, MAGNET, before))
+        self.assertEqual(len(self.client.submitted), 1)
         rows = jobs.records()
         old = datetime.now(timezone.utc) - timedelta(days=1)
         rows[CODE]["created_at"] = old.isoformat()
@@ -666,8 +683,7 @@ class DirectWorkflowTest(unittest.TestCase):
 
     def test_recovers_interrupted_marker_without_fetching_the_file_again(self):
         jobs = rc.direct_115_jobs()
-        with patch.object(p115_offline, "submit_magnet", return_value=(True, "", {})):
-            jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original)))
+        jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original)))
         self.client.receipt(2)
         with patch.object(rc, "write_media_provenance", side_effect=OSError("fixture interruption")):
             self.assertEqual(jobs.reconcile(lambda _: None), 1)
@@ -692,11 +708,206 @@ class DirectWorkflowTest(unittest.TestCase):
         provider = Direct115Provider(self.client, PARENT, self.work)
         (self.work / key).mkdir()
         self.client.create(PARENT, "replace-" + key)
-        with patch.object(p115_offline, "submit_magnet") as submit:
+        with self.assertRaisesRegex(Refused, "already exists"):
+            provider.submit(key, HASH, MAGNET)
+        self.assertEqual(self.client.submitted, [])
+        self.assertIsNone(provider.status(key, HASH))
+
+    def test_direct_submit_module_has_no_p115_dependency_and_supports_chinese_parent(self):
+        self.assertFalse(hasattr(clouddrive, "p115_offline"))
+        cn_client = FakeCloudDrive(parent=CHINESE_PARENT, parent_id="3574925522758534917")
+        with patch.dict(os.environ, {"REPLACE_CN_DIRECT_CLOUDDRIVE_FOLDER": CHINESE_PARENT}), \
+                patch("src.replace_cn_clouddrive.CloudDriveClient", return_value=cn_client), \
+                patch.object(chinese_forum, "ForumClient") as forum, \
+                patch.object(chinese_forum, "get_list_until", return_value=[{"id": CODE}]), \
+                patch.object(chinese_forum, "fetch_magnets_for_targets", return_value={CODE: {"magnet": MAGNET}}), \
+                patch.object(rc, "merge_completed_chinese"), \
+                patch.object(rc, "_refill_weekly_gaps"), \
+                patch.object(rc, "update_weekly_magnet"):
+            forum.return_value.ensure_safe.return_value = True
+            forum.return_value.request_failed = False
+            self.assertEqual(rc.main(daily=True), 0)
+            active = json.loads(self.journal.read_text())[CODE]
+            expected_folder = f"{CHINESE_PARENT}/replace-{active['request_id']}"
+            self.assertEqual(cn_client.submitted, [(MAGNET, expected_folder)])
+            evidence = json.loads((self.work / active["request_id"] / "cloud-folder.json").read_text(encoding="utf-8"))
+            self.assertEqual(evidence, {"folder": "101", "path": expected_folder,
+                                        "account": list(ACCOUNT), "info_hash": HASH})
+            cn_client.receipt(2)
+            rc.poll_direct_115()
+        self.assertEqual(json.loads(self.journal.read_text())[CODE]["phase"], "installed")
+        self.assertEqual(self.original.read_bytes(), CONTENT)
+
+    def test_submit_transport_failure_keeps_evidence_for_poll_recovery_without_resubmit(self):
+        jobs = rc.direct_115_jobs()
+        before = str(self.original), signature(self.original)
+        self.client.submit_error = Refused("CloudDrive2 RPC transport failed")
+        with self.assertRaisesRegex(Refused, "RPC transport failed"):
+            jobs.start(CODE, CODE, MAGNET, before)
+        key = jobs.records()[CODE]["request_id"]
+        self.assertTrue((self.work / key / "cloud-folder.json").is_file())
+        self.assertFalse(jobs.start(CODE, CODE, MAGNET, before))
+        self.assertEqual(len(self.client.submitted), 1)
+        self.client.submit_error = None
+        self.client.receipt(2)
+        rc.poll_direct_115()
+        self.assertEqual(jobs.records()[CODE]["phase"], "installed")
+        self.assertEqual(len(self.client.submitted), 1)
+        self.assertEqual(self.original.read_bytes(), CONTENT)
+
+    def test_submit_create_folder_failure_does_not_write_evidence_or_submit_offline(self):
+        key = "b" * 32
+        (self.work / key).mkdir()
+        provider = Direct115Provider(self.client, PARENT, self.work)
+        self.client.create_error = Refused("CloudDrive2 could not reserve the 115 folder")
+        with self.assertRaisesRegex(Refused, "could not reserve"):
+            provider.submit(key, HASH, MAGNET)
+        self.assertEqual(self.client.submitted, [])
+        self.assertFalse((self.work / key / "cloud-folder.json").exists())
+        self.assertIsNone(provider.status(key, HASH))
+
+    def test_submit_rejects_unconfirmed_non_empty_or_capability_missing_new_folder(self):
+        cases = (
+            ("missing_after_create", "not confirmed", lambda c, p: c.entries.pop(p)),
+            ("id_mismatch", "not confirmed", lambda c, p: c.entries.__setitem__(
+                p, Entry("999", p.rsplit("/", 1)[1], p, 0, ACCOUNT, True, "", True, True))),
+            ("non_decimal_id", "not confirmed", lambda c, p: c.entries.__setitem__(
+                p, Entry("not-digits", p.rsplit("/", 1)[1], p, 0, ACCOUNT, True, "", True, True))),
+            ("no_offline_download", "not confirmed", lambda c, p: c.entries.__setitem__(
+                p, Entry("101", p.rsplit("/", 1)[1], p, 0, ACCOUNT, True, "", False, True))),
+            ("no_manage_offline", "not confirmed", lambda c, p: c.entries.__setitem__(
+                p, Entry("101", p.rsplit("/", 1)[1], p, 0, ACCOUNT, True, "", True, False))),
+            ("non_empty_children", "not empty", lambda c, p: c.entries.__setitem__(
+                p + "/extra.mp4", Entry("202", "extra.mp4", p + "/extra.mp4", 1, ACCOUNT, False, ""))),
+            ("non_empty_tasks", "not empty", lambda c, p: c.rows.append(
+                Fields(number(4, 1) + text_field(5, HASH) + text_field(8, "101")))),
+        )
+        for index, (label, expected_error, mutate) in enumerate(cases):
+            with self.subTest(case=label):
+                key = f"{index + 1:032x}"
+                (self.work / key).mkdir()
+                client = FakeCloudDrive()
+                real_create = client.create
+
+                def create_and_mutate(parent, name):
+                    fid = real_create(parent, name)
+                    mutate(client, parent + "/" + name)
+                    return fid if label != "non_decimal_id" else "not-digits"
+
+                provider = Direct115Provider(client, PARENT, self.work)
+                with patch.object(client, "create", side_effect=create_and_mutate):
+                    with self.assertRaisesRegex(Refused, expected_error):
+                        provider.submit(key, HASH, MAGNET)
+                self.assertEqual(client.submitted, [])
+                self.assertFalse((self.work / key / "cloud-folder.json").exists())
+
+    def test_submit_rejects_malformed_or_newline_injected_magnet_before_rpc(self):
+        key = "c" * 32
+        (self.work / key).mkdir()
+        provider = Direct115Provider(self.client, PARENT, self.work)
+        bad_inputs = (
+            (HASH, MAGNET + "\nmagnet:?xt=urn:btih:" + "2" * 40),
+            (HASH, MAGNET + "\r\nmagnet:?xt=urn:btih:" + "2" * 40),
+            (HASH, MAGNET + " trailing"),
+            (HASH, "https://example.com/file.torrent"),
+            (HASH, MAGNET + "&xt=urn:btih:" + "2" * 40),
+            ("2" * 40, MAGNET),
+            ("not-hex", MAGNET),
+        )
+        with patch.object(self.client, "find", wraps=self.client.find) as find, \
+                patch.object(self.client, "children", wraps=self.client.children) as children, \
+                patch.object(self.client, "create", wraps=self.client.create) as create, \
+                patch.object(self.client, "add_offline", wraps=self.client.add_offline) as add_offline:
+            for bad_hash, bad_magnet in bad_inputs:
+                with self.subTest(magnet=repr(bad_magnet), info_hash=bad_hash):
+                    with self.assertRaisesRegex(Refused, "invalid direct 115 magnet"):
+                        provider.submit(key, bad_hash, bad_magnet)
+            find.assert_not_called()
+            children.assert_not_called()
+            create.assert_not_called()
+            add_offline.assert_not_called()
+        self.assertFalse((self.work / key / "cloud-folder.json").exists())
+
+    def test_duplicate_submit_blocked_locally_remotely_and_by_daily_limit(self):
+        # 1. Local cloud-folder.json already exists -> fail fast before any remote RPC.
+        key = "d" * 32
+        (self.work / key).mkdir()
+        evidence = self.work / key / "cloud-folder.json"
+        evidence.write_text('{"folder":"101"}', encoding="utf-8")
+        provider = Direct115Provider(self.client, PARENT, self.work)
+        with patch.object(self.client, "find") as find, \
+                patch.object(self.client, "children") as children, \
+                patch.object(self.client, "create") as create, \
+                patch.object(self.client, "add_offline") as add_offline:
             with self.assertRaisesRegex(Refused, "already exists"):
                 provider.submit(key, HASH, MAGNET)
-            submit.assert_not_called()
-        self.assertIsNone(provider.status(key, HASH))
+            find.assert_not_called()
+            children.assert_not_called()
+            create.assert_not_called()
+            add_offline.assert_not_called()
+
+        # 2. Case-insensitive remote child collision -> blocked before create/add_offline.
+        key2 = "e" * 32
+        (self.work / key2).mkdir()
+        upper_name = "REPLACE-" + key2.upper()
+        self.client.entries[PARENT + "/" + upper_name] = Entry(
+            "199", upper_name, PARENT + "/" + upper_name, 0, ACCOUNT, True, "", True, True
+        )
+        with patch.object(self.client, "create", wraps=self.client.create) as create:
+            with self.assertRaisesRegex(Refused, "already exists"):
+                provider.submit(key2, HASH, MAGNET)
+            create.assert_not_called()
+        self.assertEqual(self.client.submitted, [])
+        self.assertFalse((self.work / key2 / "cloud-folder.json").exists())
+
+        # 3. Second code on the same day blocked by daily admission limit.
+        other_code = "DEMO-037"
+        other_original = self.library / other_code / f"{other_code}.mp4"
+        other_original.parent.mkdir()
+        other_original.write_bytes(b"other old")
+        jobs = rc.direct_115_jobs()
+        self.assertTrue(jobs.start(CODE, CODE, MAGNET, (str(self.original), signature(self.original))))
+        self.assertFalse(jobs.start(other_code, other_code, "magnet:?xt=urn:btih:" + "2" * 40,
+                                    (str(other_original), signature(other_original))))
+        self.assertEqual(len(self.client.submitted), 1)
+
+    def test_missing_or_unavailable_parent_directory_refuses_before_remote_write(self):
+        bad_parents = (
+            ("missing_parent", None),
+            ("parent_is_file", Entry("100", "中文换版", CHINESE_PARENT, 12, ACCOUNT, False, "", True, True)),
+            ("wrong_cloud", Entry("100", "中文换版", CHINESE_PARENT, 0, ("pikpak", "test"), True, "", True, True)),
+            ("empty_account_user", Entry("100", "中文换版", CHINESE_PARENT, 0, ("115open", ""), True, "", True, True)),
+            ("empty_parent_id", Entry("", "中文换版", CHINESE_PARENT, 0, ACCOUNT, True, "", True, True)),
+            ("wrong_parent_path", Entry("100", "中文换版", "/115open/other", 0, ACCOUNT, True, "", True, True)),
+            ("wrong_parent_name", Entry("100", "other", CHINESE_PARENT, 0, ACCOUNT, True, "", True, True)),
+            ("cannot_offline_download", Entry("100", "中文换版", CHINESE_PARENT, 0, ACCOUNT, True, "", False, True)),
+            ("cannot_manage_offline", Entry("100", "中文换版", CHINESE_PARENT, 0, ACCOUNT, True, "", True, False)),
+        )
+        for index, (label, entry) in enumerate(bad_parents):
+            with self.subTest(case=label):
+                key = f"{index + 100:032x}"
+                (self.work / key).mkdir()
+                client = FakeCloudDrive(parent=CHINESE_PARENT)
+                if entry is None:
+                    client.entries.pop(CHINESE_PARENT)
+                else:
+                    client.entries[CHINESE_PARENT] = entry
+                provider = Direct115Provider(client, CHINESE_PARENT, self.work)
+                with patch.object(client, "children") as children, \
+                        patch.object(client, "create") as create, \
+                        patch.object(client, "add_offline") as add_offline:
+                    with self.assertRaisesRegex(Refused, "CloudDrive2 115 parent unavailable"):
+                        provider.submit(key, HASH, MAGNET)
+                    children.assert_not_called()
+                    create.assert_not_called()
+                    add_offline.assert_not_called()
+                self.assertFalse((self.work / key / "cloud-folder.json").exists())
+
+        for bad_config in ("", "/", "/115open", "/115open/中文换版/", "/115open/../艾薇",
+                           "/115open/a\\b", "/115open/a\nb", "/115open/a\x7fb"):
+            with self.subTest(bad_parent_config=repr(bad_config)):
+                with self.assertRaisesRegex(Refused, "dedicated CloudDrive2 115 directory"):
+                    Direct115Provider(self.client, bad_config, self.work)
 
 
 class DirectTransportTest(unittest.TestCase):
@@ -841,3 +1052,168 @@ class DirectTransportTest(unittest.TestCase):
                 deferred = log.call_args_list[0].args[0]
                 self.assertIn(message, deferred)
                 self.assertNotIn("private configuration", deferred)
+
+    def _run_stubbed_rpc(self, action, *, response_body=b"", status=200, grpc_status=b"0", perform_error=None):
+        import curl_cffi
+
+        recorded = {}
+
+        class FakeCurl:
+            def setopt(self, option, value):
+                recorded[option] = value
+
+            def perform(self):
+                if perform_error is not None:
+                    raise perform_error
+                if response_body:
+                    recorded[curl_cffi.CurlOpt.WRITEFUNCTION](response_body)
+                if grpc_status is not None:
+                    recorded[curl_cffi.CurlOpt.HEADERDATA].write(
+                        b"HTTP/2 200\r\ncontent-type: application/grpc\r\ngrpc-status: " + grpc_status + b"\r\n"
+                    )
+
+            def getinfo(self, info):
+                if info == curl_cffi.CurlInfo.RESPONSE_CODE:
+                    return status
+                return 0
+
+            def close(self):
+                recorded["closed"] = True
+
+        with patch.object(curl_cffi, "Curl", side_effect=FakeCurl):
+            result = action()
+        return result, recorded
+
+    def test_clouddrive_add_offline_wire_format_utf8_and_failures_without_credential_leak(self):
+        import curl_cffi
+
+        token = "secret-token-fixture"
+        client = clouddrive.CloudDriveClient("http://127.0.0.1:19798", token)
+        folder = CHINESE_PARENT + "/replace-" + "a" * 32
+        ok_body = grpc_frame(number(1, 1))
+        _, recorded = self._run_stubbed_rpc(lambda: client.add_offline(MAGNET, folder), response_body=ok_body)
+        self.assertTrue(recorded["closed"])
+        self.assertEqual(recorded[curl_cffi.CurlOpt.URL],
+                         "http://127.0.0.1:19798/clouddrive.CloudDriveFileSrv/AddOfflineFiles")
+        self.assertEqual(recorded[curl_cffi.CurlOpt.HTTP_VERSION], curl_cffi.CurlHttpVersion.V2_PRIOR_KNOWLEDGE)
+        self.assertEqual(recorded[curl_cffi.CurlOpt.PROXY], "")
+        self.assertEqual(recorded[curl_cffi.CurlOpt.TIMEOUT], 30)
+        self.assertEqual(recorded[curl_cffi.CurlOpt.POST], 1)
+        self.assertEqual(recorded[curl_cffi.CurlOpt.HTTPHEADER], [
+            b"content-type: application/grpc",
+            b"te: trailers",
+            ("authorization: Bearer " + token).encode("ascii"),
+        ])
+        expected_payload = text_field(1, MAGNET) + text_field(2, folder) + b"\x18\x0a"
+        expected_frame = grpc_frame(expected_payload)
+        self.assertEqual(recorded[curl_cffi.CurlOpt.POSTFIELDS], expected_frame)
+        self.assertEqual(recorded[curl_cffi.CurlOpt.POSTFIELDSIZE], len(expected_frame))
+        decoded = next(grpc_frames(recorded[curl_cffi.CurlOpt.POSTFIELDS]))
+        self.assertEqual(decoded.text(1), MAGNET)
+        self.assertEqual(decoded.text(2), folder)
+        self.assertEqual(decoded.one(3, 0), clouddrive.CHECK_FOLDER_AFTER_SECS)
+
+        # Success with optional resultFilePaths (field 3) also accepted.
+        ok_with_paths = grpc_frame(number(1, 1) + text_field(3, folder + "/file.mp4"))
+        self._run_stubbed_rpc(lambda: client.add_offline(MAGNET, folder), response_body=ok_with_paths)
+
+        # Failure modes: duplicate 10008, empty/false result, warning/error with success=True,
+        # gRPC status errors (including NOT_FOUND=5), and transport errors.
+        duplicate_msg = "code: 10008, 任务已存在，请勿输入重复的链接地址"
+        failure_cases = (
+            ("duplicate_10008", grpc_frame(number(1, 0) + text_field(2, duplicate_msg)), b"0", None,
+             "CloudDrive2 115 submission unconfirmed"),
+            ("empty_false_result", grpc_frame(b""), b"0", None,
+             "CloudDrive2 115 submission unconfirmed"),
+            ("success_with_error_message", grpc_frame(number(1, 1) + text_field(2, "error " + token)), b"0", None,
+             "CloudDrive2 115 submission unconfirmed"),
+            ("grpc_permission_denied", b"", b"7", None,
+             "CloudDrive2 RPC rejected or incomplete"),
+            ("grpc_not_found_not_swallowed", b"", b"5", None,
+             "CloudDrive2 RPC rejected or incomplete"),
+            ("grpc_unauthenticated", b"", b"16", None,
+             "CloudDrive2 RPC rejected or incomplete"),
+            ("transport_timeout", b"", None, RuntimeError("connect failed Bearer " + token),
+             "CloudDrive2 RPC transport failed"),
+        )
+        for label, body, grpc_status, err, expected in failure_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(Refused) as ctx:
+                    self._run_stubbed_rpc(lambda: client.add_offline(MAGNET, folder),
+                                          response_body=body, grpc_status=grpc_status, perform_error=err)
+                self.assertEqual(str(ctx.exception), expected)
+                self.assertNotIn(token, str(ctx.exception))
+                self.assertNotIn("10008", str(ctx.exception))
+                self.assertNotIn("任务已存在", str(ctx.exception))
+
+        # Validation rejects newline injection or invalid paths before opening Curl.
+        with patch.object(curl_cffi, "Curl", side_effect=AssertionError("must not invoke Curl")):
+            for bad_magnet in (MAGNET + "\n" + MAGNET, "http://example.com/a.torrent"):
+                with self.assertRaisesRegex(Refused, "invalid CloudDrive2 offline magnet"):
+                    client.add_offline(bad_magnet, folder)
+            for bad_path in ("", "/", "/115open", "/115open/中文换版/", "/115open/../艾薇", "/115open/a\nb"):
+                with self.assertRaisesRegex(Refused, "invalid CloudDrive2 offline destination"):
+                    client.add_offline(MAGNET, bad_path)
+
+    def test_clouddrive_find_capabilities_missing_and_create_error_message(self):
+        client = clouddrive.CloudDriveClient("http://127.0.0.1:19798", "fixture-token")
+        cloud_api = text_field(1, "115open") + text_field(2, "account-user")
+        folder_bytes = (
+            text_field(1, "3574925522758534917")
+            + text_field(2, "中文换版")
+            + text_field(3, CHINESE_PARENT)
+            + message_field(9, cloud_api)
+            + number(30, 1)
+            + number(66, 1)
+            + number(75, 1)
+        )
+        entry, recorded = self._run_stubbed_rpc(lambda: client.find(CHINESE_PARENT),
+                                                response_body=grpc_frame(folder_bytes))
+        import curl_cffi
+        find_req = next(grpc_frames(recorded[curl_cffi.CurlOpt.POSTFIELDS]))
+        self.assertEqual(find_req.text(1), "/115open")
+        self.assertEqual(find_req.text(2), "中文换版")
+        self.assertEqual(entry.id, "3574925522758534917")
+        self.assertEqual(entry.name, "中文换版")
+        self.assertEqual(entry.path, CHINESE_PARENT)
+        self.assertEqual(entry.account, ("115open", "account-user"))
+        self.assertTrue(entry.is_directory)
+        self.assertTrue(entry.can_offline_download)
+        self.assertTrue(entry.can_manage_offline)
+
+        # Omitted fields 66 and 75 default to False.
+        without_caps = (
+            text_field(1, "3574925522758534917")
+            + text_field(2, "中文换版")
+            + text_field(3, CHINESE_PARENT)
+            + message_field(9, cloud_api)
+            + number(30, 1)
+        )
+        entry_no_caps, _ = self._run_stubbed_rpc(lambda: client.find(CHINESE_PARENT),
+                                                 response_body=grpc_frame(without_caps))
+        self.assertFalse(entry_no_caps.can_offline_download)
+        self.assertFalse(entry_no_caps.can_manage_offline)
+
+        # gRPC NOT_FOUND (5) maps cleanly to None for missing parent directory.
+        missing_entry, _ = self._run_stubbed_rpc(lambda: client.find(CHINESE_PARENT),
+                                                 response_body=b"", grpc_status=b"5")
+        self.assertIsNone(missing_entry)
+
+        # CreateFolder succeeds only when result.success == 1 and result.errorMessage == "".
+        created_ok = grpc_frame(
+            message_field(1, text_field(1, "3574925522758534999"))
+            + message_field(2, number(1, 1))
+        )
+        fid, _ = self._run_stubbed_rpc(lambda: client.create(CHINESE_PARENT, "replace-" + "a" * 32),
+                                       response_body=created_ok)
+        self.assertEqual(fid, "3574925522758534999")
+
+        for bad_result in (number(1, 0) + text_field(2, "permission denied"),
+                           number(1, 1) + text_field(2, "unexpected error")):
+            bad_frame = grpc_frame(
+                message_field(1, text_field(1, "3574925522758534999"))
+                + message_field(2, bad_result)
+            )
+            with self.assertRaisesRegex(Refused, "could not reserve the 115 folder"):
+                self._run_stubbed_rpc(lambda: client.create(CHINESE_PARENT, "replace-" + "a" * 32),
+                                      response_body=bad_frame)

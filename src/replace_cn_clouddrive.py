@@ -9,16 +9,16 @@ import posixpath
 import re
 import struct
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from qb_file_selection import magnet_info_hash
-from src import p115_offline
 from src.replace_cn_cloud import CloudFile, Receipt, Refused, require, sync_dir
 from weekly_store import atomic_write_json
 
 
 SERVICE = "/clouddrive.CloudDriveFileSrv/"
 MAX_RESPONSE = 8 * 1024 * 1024
+CHECK_FOLDER_AFTER_SECS = 10
 DOWNLOAD_BYTES_PER_SECOND = 24 * 1024 * 1024
 HEALTH_INTERVAL = 15
 DEFAULT_HEALTH_URL = "http://server:31471/api/version"
@@ -75,12 +75,18 @@ class PacedDownload:
 
 
 def varint(value):
+    require(isinstance(value, int) and not isinstance(value, bool) and 0 <= value < (1 << 64),
+            "invalid CloudDrive2 protobuf integer")
     encoded = bytearray()
     while value > 127:
         encoded.append((value & 127) | 128)
         value >>= 7
     encoded.append(value)
     return bytes(encoded)
+
+
+def varint_field(number, value):
+    return varint(number << 3) + varint(value)
 
 
 def text_field(number, value):
@@ -217,8 +223,21 @@ class CloudDriveClient:
 
     def create(self, parent, name):
         row = self.unary("CreateFolder", text_field(1, parent) + text_field(2, name))
-        require(row.message(2).one(1, 0) == 1, "CloudDrive2 could not reserve the 115 folder")
+        result = row.message(2)
+        require(result.one(1, 0) == 1 and not result.text(2), "CloudDrive2 could not reserve the 115 folder")
         return row.message(1).text(1)
+
+    def add_offline(self, magnet, path):
+        require(isinstance(magnet, str) and magnet.lower().startswith("magnet:?")
+                and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in magnet),
+                "invalid CloudDrive2 offline magnet")
+        require(isinstance(path, str) and path.startswith("/") and len(path.split("/")) >= 3
+                and all(part not in ("", ".", "..") for part in path[1:].split("/"))
+                and "\\" not in path and all(ord(c) >= 32 and ord(c) != 127 for c in path),
+                "invalid CloudDrive2 offline destination")
+        payload = text_field(1, magnet) + text_field(2, path) + varint_field(3, CHECK_FOLDER_AFTER_SECS)
+        row = self.unary("AddOfflineFiles", payload)
+        require(row.one(1, 0) == 1 and not row.text(2), "CloudDrive2 115 submission unconfirmed")
 
     @contextmanager
     def open_file(self, path, size):
@@ -249,6 +268,8 @@ class Entry:
     account: tuple
     is_directory: bool
     sha1: str
+    can_offline_download: bool = False
+    can_manage_offline: bool = False
 
     @classmethod
     def from_fields(cls, row):
@@ -256,7 +277,7 @@ class Entry:
         hashes = {item.one(1, 0): item.text(2) for item in row.messages(70)}
         return cls(row.text(1), row.text(2), row.text(3), row.one(4, 0),
                    (account.text(1).casefold(), account.text(2)), bool(row.one(30, 0)),
-                   hashes.get(2, "").lower())
+                   hashes.get(2, "").lower(), bool(row.one(66, 0)), bool(row.one(75, 0)))
 
     def verify(self, location, account):
         require(self.id and self.path == location and self.name == posixpath.basename(location)
@@ -269,7 +290,7 @@ class Direct115Provider:
         self.health = DownloadHealth(health_url, health_timeout)
         require(parent.startswith("/") and len(parent.split("/")) >= 3 and
                 all(part not in ("", ".", "..") for part in parent[1:].split("/"))
-                and "\\" not in parent and all(ord(c) >= 32 for c in parent),
+                and "\\" not in parent and all(ord(c) >= 32 and ord(c) != 127 for c in parent),
                 "configure a dedicated CloudDrive2 115 directory")
 
     def paths(self, key):
@@ -278,26 +299,39 @@ class Direct115Provider:
         return self.parent + "/" + name, self.workspace / key / "cloud-folder.json"
 
     def submit(self, key, info_hash, magnet):
-        config = p115_offline.load_config()
-        require(config.get("enabled") and config.get("cookies"), "A/GARDEN 115 is not configured")
         path, evidence = self.paths(key)
+        require(isinstance(info_hash, str) and re.fullmatch(r"[0-9a-f]{40}", info_hash),
+                "invalid direct 115 magnet")
+        require(isinstance(magnet, str) and magnet.lower().startswith("magnet:?")
+                and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in magnet),
+                "invalid direct 115 magnet")
+        topics = parse_qs(urlsplit(magnet).query).get("xt", ())
+        hashes = [xt for xt in topics if xt.lower().startswith("urn:btih:")]
+        require(len(hashes) == 1 and magnet_info_hash(magnet) == info_hash, "invalid direct 115 magnet")
+        require(not evidence.exists(), "115 request folder already exists")
         parent = self.client.find(self.parent)
-        require(parent and parent.is_directory and parent.path == self.parent and parent.account[0] in ("115", "115open")
-                and parent.account[1], "CloudDrive2 115 parent unavailable")
-        require(not evidence.exists() and self.client.find(path) is None, "115 request folder already exists")
-        folder_id = self.client.create(self.parent, posixpath.basename(path))
+        require(parent and parent.id and parent.is_directory and parent.path == self.parent
+                and parent.name == posixpath.basename(self.parent)
+                and parent.account[0] in ("115", "115open") and parent.account[1]
+                and parent.can_offline_download and parent.can_manage_offline,
+                "CloudDrive2 115 parent unavailable")
+        name = posixpath.basename(path)
+        conflicts = [item for item in self.client.children(self.parent)
+                     if item.name.casefold() == name.casefold()]
+        require(not conflicts and self.client.find(path) is None, "115 request folder already exists")
+        folder_id = self.client.create(self.parent, name)
         folder = self.client.find(path)
         require(folder and folder.is_directory and folder.id == folder_id
-                and folder.id.isascii() and folder.id.isdecimal(), "115 request folder not confirmed")
+                and folder.id.isascii() and folder.id.isdecimal()
+                and folder.can_offline_download and folder.can_manage_offline,
+                "115 request folder not confirmed")
         folder.verify(path, parent.account)
         require(not self.client.children(path) and not self.client.tasks(path), "115 request folder not empty")
+        require(not evidence.exists(), "115 request folder already exists")
         atomic_write_json(str(evidence), {"folder": folder.id, "path": path, "account": list(parent.account),
                                          "info_hash": info_hash})
         sync_dir(evidence.parent)
-        ok, _, _ = p115_offline.submit_magnet(magnet, cookies=config["cookies"],
-                                             save_path="/" + path.split("/", 2)[2],
-                                             expected_dir_id=int(folder.id))
-        require(ok, "115 submission unconfirmed")
+        self.client.add_offline(magnet, path)
 
     def status(self, key, info_hash):
         path, evidence = self.paths(key)
