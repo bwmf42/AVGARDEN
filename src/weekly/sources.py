@@ -1,6 +1,6 @@
 """每日推荐列表源：98堂 forum-37（可回退 JavBus）。
 
-默认：plwt.kpqq4.com/forum-37-N.html，WEEKLY_MAX_PAGES 页。
+默认：epldt.ahyuh.luxe/forum-37-N.html，WEEKLY_MAX_PAGES 页。
 环境变量 WEEKLY_LIST_SOURCE=javbus 可切回旧 JavBus 今日新種逻辑。
 """
 import os

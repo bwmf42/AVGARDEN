@@ -27,7 +27,7 @@ if _ROOT not in sys.path:
 from video_id import normalize_video_id  # noqa: E402
 
 PROXY = None
-BASE = os.environ.get("CHINESE_FORUM_BASE", "https://plwt.kpqq4.com").rstrip("/")
+BASE = os.environ.get("CHINESE_FORUM_BASE", "https://epldt.ahyuh.luxe").rstrip("/")
 FID = os.environ.get("CHINESE_FORUM_FID", "103")
 IMPERSONATE = os.environ.get("CHINESE_FORUM_IMPERSONATE", "chrome120")
 PAGE_DELAY_MIN = float(os.environ.get("CHINESE_FORUM_PAGE_DELAY_MIN", "12"))
@@ -515,6 +515,12 @@ class ForumClient:
                 if self._is_safe_gate(r2.text or ""):
                     last_err = "safe gate still present after _safe cookie"
                     _log(last_err)
+                    self._safe_token = ""
+                    try:
+                        os.unlink(SAFE_SESSION_PATH)
+                    except OSError:
+                        pass
+                    self.session = requests.Session()
                     time.sleep(min(20.0, 2 ** attempt + random.uniform(1, 3)))
                     continue
                 self._safe_ok = True
@@ -553,11 +559,16 @@ class ForumClient:
             parts.append(f"_safe={self._safe_token}")
             seen.add("_safe")
         try:
-            for c in self.session.cookies:
-                if c.name in seen:
+            items = (
+                self.session.cookies.items()
+                if hasattr(self.session.cookies, "items")
+                else [(c.name, c.value) for c in self.session.cookies]
+            )
+            for name, val in items:
+                if name in seen:
                     continue
-                parts.append(f"{c.name}={c.value}")
-                seen.add(c.name)
+                parts.append(f"{name}={val}")
+                seen.add(name)
         except Exception:
             pass
         return "; ".join(parts)
