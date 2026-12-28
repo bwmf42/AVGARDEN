@@ -308,16 +308,32 @@ def merge_watcher():
         log("Merge watcher disabled (MERGE_ENABLE=0)")
         return
 
+    peach_enabled = os.environ.get("CHINESE_REPLACE_PROVIDER", "").strip().lower() == "peach-115"
+    next_peach_check = 0.0
+
+    def poll_peach():
+        nonlocal next_peach_check
+        if not peach_enabled:
+            return
+        now = time.monotonic()
+        if now < next_peach_check:
+            return
+        next_peach_check = now + 300
+        try:
+            importlib.import_module("replace_chinese").poll_peach_replacements()
+        except Exception as exc:
+            log(f"Chinese Peach reconciliation pending ({type(exc).__name__})")
+
     while running:
         now = datetime.now()
         target = next_merge_target(now)
         delay = max(0.0, (target - now).total_seconds())
         log(f"Chinese merge: next run at {target.strftime('%Y-%m-%d %H:%M')} ({delay/60:.0f} min)")
-        slept = 0.0
-        while running and slept < delay:
-            chunk = min(60.0, delay - slept)
-            time.sleep(chunk)
-            slept += chunk
+        while running and datetime.now() < target:
+            poll_peach()
+            remaining = (target - datetime.now()).total_seconds()
+            if remaining > 0:
+                time.sleep(min(60.0, remaining))
         if not running:
             break
 
@@ -338,7 +354,13 @@ def merge_watcher():
             log(f"Merge watcher error: {e}")
             log_write("ReplaceCN", f"每日中文替换扫描失败: {e}")
             # 失败不 mark，当天窗口内可再排一次
-            time.sleep(3600)
+            if peach_enabled:
+                retry_at = time.monotonic() + 3600
+                while running and time.monotonic() < retry_at:
+                    poll_peach()
+                    time.sleep(min(60.0, max(0.0, retry_at - time.monotonic())))
+            else:
+                time.sleep(3600)
 
 
 def run_titlezh_retry(reason=""):

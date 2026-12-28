@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 import launcher
@@ -78,6 +78,17 @@ class ReplacementScanTest(unittest.TestCase):
                 self.assertEqual(rc.main(), 0 if empty else 1)
         self.assertEqual(self.mocks["merge_completed_chinese"].call_count, 2)
         self.listing.assert_not_called()
+
+    def test_peach_mode_routes_only_exact_forum_match_to_peach(self):
+        bridge = mock.Mock()
+        with mock.patch.object(rc, "peach_replacement", return_value=bridge):
+            self.assertEqual(rc.main(daily=True), 0)
+        bridge.settle.assert_called_once_with()
+        bridge.submit.assert_called_once_with("SNOS-279", "SNOS-279-original",
+                                              "magnet:?xt=urn:btih:" + "a" * 40, "a" * 40)
+        self.mocks["merge_completed_chinese"].assert_called_once_with(sweep=False)
+        for key in ("qb_add_magnet", "pause_superseded_tasks", "save_pending", "update_weekly_magnet"):
+            self.mocks[key].assert_not_called()
 
     def test_since_overrides_old_or_missing_nfo_date(self):
         for earliest in (date(2020, 1, 1), None):
@@ -188,6 +199,28 @@ class ReplacementGuardTest(unittest.TestCase):
 
 
 class DailyWatcherTest(unittest.TestCase):
+    def test_peach_reconciliation_runs_outside_the_forum_window(self):
+        started = datetime(2026, 11, 17, 12)
+        elapsed = 0.0
+        replacement = mock.Mock()
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed >= 360:
+                launcher.running = False
+
+        with mock.patch.object(launcher, "running", True), mock.patch.object(launcher, "datetime") as clock, \
+             mock.patch.object(launcher, "next_merge_target", return_value=started + timedelta(hours=1)), \
+             mock.patch.object(launcher.time, "monotonic", side_effect=lambda: elapsed), \
+             mock.patch.object(launcher.time, "sleep", side_effect=advance), \
+             mock.patch.object(launcher, "log"), mock.patch("importlib.import_module", return_value=replacement), \
+             mock.patch.dict(os.environ, {"MERGE_ENABLE": "1", "CHINESE_REPLACE_PROVIDER": "peach-115"}):
+            clock.now.side_effect = lambda: started + timedelta(seconds=elapsed)
+            launcher.merge_watcher()
+        self.assertEqual(replacement.poll_peach_replacements.call_count, 2)
+        replacement.main.assert_not_called()
+
     def run_watcher(self, results, completed=False):
         marks = []
         fake = mock.Mock()

@@ -8,6 +8,7 @@
 """
 import base64, json, os, re, time, random, shutil, subprocess, sys, urllib.parse, urllib.request
 from datetime import datetime
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src.log_writer import write as log_write
 from src.media_dates import preserve_directory, preserve_library_dates
@@ -763,7 +764,7 @@ def scan_library(save_path=None):
     }
 
 @preserve_library_dates
-def merge_completed_chinese():
+def merge_completed_chinese(*, sweep=True):
     """检查已下载完成的中文字幕版，合并到原文件夹"""
     import urllib.request
     pending = load_pending()
@@ -927,6 +928,8 @@ def merge_completed_chinese():
 
     if merged:
         log(f"  Merged {merged} Chinese torrent(s)")
+    if not sweep:
+        return
     # 历史目录只在 qB 状态可确认时清理；活跃/做种目录全部保护。
     try:
         response = opener.open(urllib.request.Request(f"{QB_URL}/api/v2/torrents/info"), timeout=10)
@@ -1240,6 +1243,82 @@ def _refill_weekly_gaps():
     return refilled
 
 
+def peach_original(code, folder):
+    root = Path(SAVE_PATH).resolve()
+    if (not folder or Path(folder).name != folder or folder.startswith(("_", "."))
+            or normalize_local_video_id(folder) != code):
+        return None
+    matching = [path for path in root.iterdir()
+                if not path.name.startswith(("_", ".")) and normalize_local_video_id(path.name) == code
+                and path.is_dir()]
+    target = root / folder
+    if matching != [target] or target.is_symlink():
+        return None
+    files = collect_main_video_candidates(str(target))
+    if len(files) != 1:
+        return None
+    video = Path(files[0]["path"])
+    other_videos = (path for path in target.iterdir() if not path.name.startswith(".")
+                    and path.suffix.lower() in (".mp4", ".mkv", ".avi", ".m4v", ".mov", ".ts", ".webm"))
+    if (video.parent != target or any(path != video for path in other_videos)
+            or dir_has_cn_video(str(target), folder, [video.name], code)):
+        return None
+    return video
+
+
+def peach_destination_busy(code, folder):
+    try:
+        with open(QUEUE_FILE, encoding="utf-8") as handle:
+            queue = json.load(handle)
+    except FileNotFoundError:
+        queue = []
+    if not isinstance(queue, list):
+        raise ValueError("Invalid local download queue")
+    if any(normalize_local_video_id(item.get("code")) == code
+           and item.get("status") in ("queued", "pending", "processing", "downloading") for item in queue):
+        return True
+    if any((item.get("avid") == code or item.get("target_dir") == folder) if isinstance(item, dict)
+           else item == code for item in load_pending().values()):
+        return True
+    opener = qb_login()
+    with opener.open(f"{QB_URL}/api/v2/torrents/info", timeout=10) as response:
+        torrents = json.load(response)
+    if not isinstance(torrents, list):
+        raise ValueError("Invalid qB task list")
+    return bool(matching_qb_tasks(torrents, code, include_broken=True)
+                or os.path.realpath(os.path.join(SAVE_PATH, folder)) in qb_protected_media_dirs(torrents))
+
+
+def peach_asset_matches(asset, code):
+    name = asset.get("name") or ""
+    if (not isinstance(name, str) or os.path.basename(name) != name or "\\" in name
+            or not name.lower().endswith(".mp4") or not has_cn_marker_for_avid(name, code)):
+        return False
+    stem = re.sub(r"(?<=\d)(?:CH|C)(?=$|[ ._-])", "", name[:-4], flags=re.IGNORECASE)
+    return normalize_local_video_id(asset.get("code")) == code == normalize_local_video_id(stem)
+
+
+def peach_replacement():
+    provider = os.environ.get("CHINESE_REPLACE_PROVIDER", "qbittorrent").strip().lower()
+    if provider == "qbittorrent":
+        return None
+    if provider != "peach-115":
+        raise ValueError("Unknown CHINESE_REPLACE_PROVIDER")
+    from src.peach_chinese import PeachClient, PeachReplacement
+
+    client = PeachClient(os.environ.get("CHINESE_PEACH_URL", ""), os.environ.get("CHINESE_PEACH_TOKEN", ""),
+                         os.environ.get("CHINESE_PEACH_PROVIDER", "115"), os.environ.get("CHINESE_PEACH_TARGET", ""))
+    journal = os.environ.get("CHINESE_PEACH_JOURNAL", "/db/chinese_peach_pending.json")
+    return PeachReplacement(client, SAVE_PATH, journal, peach_original, peach_destination_busy,
+                            validate_video_file, peach_asset_matches, log)
+
+
+def poll_peach_replacements():
+    replacement = peach_replacement()
+    if replacement is not None:
+        replacement.settle()
+
+
 def main(*, daily=False):
     """Return nonzero on an incomplete scan so the daily watcher can retry."""
     backfill = BACKFILL and not daily
@@ -1279,10 +1358,15 @@ def _run_replacement(backfill, dry_run, since, stats):
     log(f"=== Start mode={mode} dry_run={dry_run} ===")
     log(f"SAVE_PATH={SAVE_PATH}")
     chinese_forum.set_proxy(PROXY)
+    peach = peach_replacement()
 
     # 0. 先合并已完成的中文字幕版
     if not dry_run:
-        merge_completed_chinese()
+        if peach is None:
+            merge_completed_chinese()
+        else:
+            merge_completed_chinese(sweep=False)
+            peach.settle()
     else:
         log("DRY_RUN: skip merge_completed_chinese")
 
@@ -1369,6 +1453,24 @@ def _run_replacement(backfill, dry_run, since, stats):
             no_magnet += 1
             continue
         magnet = info["magnet"]
+        if peach is not None:
+            from src.peach_chinese import ReplacementError
+
+            try:
+                if dry_run:
+                    if peach_original(avid, target_dirname) is not None:
+                        log(f"DRY_RUN would send {avid} directly to Peach 115")
+                        added += 1
+                elif peach.submit(avid, target_dirname, magnet, magnet_info_hash(magnet)):
+                    log(f"  {avid}: submitted Chinese edition through Peach 115")
+                    added += 1
+                else:
+                    existing_qb += 1
+            except (OSError, ValueError, ReplacementError) as exc:
+                details = str(exc) if isinstance(exc, ReplacementError) else type(exc).__name__
+                log(f"  {avid}: Peach Chinese submission paused ({details})")
+                add_failed += 1
+            continue
         if qb_has_cn_avid(avid):
             existing_qb += 1
             log(f"  Skip {avid}: already has Chinese version in qB")

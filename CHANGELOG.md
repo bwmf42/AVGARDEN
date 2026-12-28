@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- 库内补中文版新增可选的 Peach 115 自动链路。按论坛精确番号提交，Peach 入库后校验 MP4 并在原路径原子替换，保留原版备份和媒体资料。普通下载和默认 qB 替换沿用原入口。
+
 - Update default 98tang forum base URL (`CHINESE_FORUM_BASE`) and mihomo routing snippet from `https://plwt.kpqq4.com` to `https://epldt.ahyuh.luxe`; also clear stale cached `_safe` cookies and read `curl_cffi` session cookies via `.items()` in `src/weekly/chinese_forum.py` so safe-gate auth recovers cleanly after proxy node changes.
 
 - Fix forum-103 list post dates: read the author column only (`title` for recent posts, plain text such as `2026-10-05` for older ones). Posts older than a week used to take the last-reply date or today, so a `CHINESE_FORUM_BACKFILL_SINCE` backfill never reached its stop date (a dry run paged 3651 pages over 34 hours). Listing also stops after 3 consecutive pages without new codes, since the site repeats its last page.
